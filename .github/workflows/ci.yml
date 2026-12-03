@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  backend:
+    name: Backend
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt
+      - name: Check release versions
+        run: |
+          backend_version=$(cargo +stable metadata --no-deps --locked --format-version 1 |
+            jq -er '.packages[] | select(.name == "tally") | .version')
+          frontend_version=$(jq -er '.version' frontend/package.json)
+          release_version=$(jq -er '.["."]' .release-please-manifest.json)
+          if [[ "$backend_version" != "$release_version" || "$frontend_version" != "$release_version" ]]; then
+            echo "Release versions differ (backend $backend_version, frontend $frontend_version, manifest $release_version)."
+            exit 1
+          fi
+      - run: cargo +stable fmt --check
+      - run: cargo +stable test --locked
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          version: 12
+          working-directory: frontend
+          require-lockfile: true
+      - run: pnpm check
+      - run: pnpm build
