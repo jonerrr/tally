@@ -1,27 +1,35 @@
 <script lang="ts">
+  import { toggleRange } from './selection';
+  import { SvelteSet } from 'svelte/reactivity';
   import GuidePicker from './GuidePicker.svelte';
   import ChannelTest from './ChannelTest.svelte';
   import {
-    channelChanges, displayName, hideBrokenIcon, logoUrl, plexCategories, sortedChannels,
-    type PublishedChannel, type UnpublishedChannel
+    catalogAnnouncement, channelChanges, displayName, eventScheduleLabel, formatEventTime,
+    hideBrokenIcon, logoUrl, plexCategories, sortedChannels,
+    type EventSchedules, type PublishedChannel, type UnpublishedChannel
   } from './editor';
 
-  let { channels, removed, selectedId, disabled, published, onselect, onedit, onremove, onrestore }:
+  let { channels, removed, selectedId, disabled, published, schedules, schedulesLoading, onselect, onedit, onremove, onrestore }:
     {
       channels: UnpublishedChannel[];
       removed: PublishedChannel[];
       selectedId: string;
       disabled: boolean;
       published: Map<string, PublishedChannel> | null;
+      schedules: EventSchedules | null;
+      schedulesLoading: boolean;
       onselect: (id: string) => void;
-      onedit: (id: string, changes: Partial<UnpublishedChannel>) => void;
-      onremove: (id: string) => void;
-      onrestore: (channel: PublishedChannel) => void;
+      onedit: (ids: string[], changes: Partial<UnpublishedChannel>) => void;
+      onremove: (ids: string[]) => void;
+      onrestore: (channels: PublishedChannel[]) => boolean;
     } = $props();
 
   let query = $state('');
+  let anchor: string | null = null;
+  const checked = new SvelteSet<string>();
+  let selectedAction = $state('');
   const normalizedQuery = $derived(query.trim().toLowerCase());
-  const selected = $derived(channels.find((channel) => channel.id === selectedId));
+  const channel = $derived(channels.find((row) => row.id === selectedId));
   const filtered = $derived(sortedChannels(channels).filter((row) =>
     `${row.number} ${displayName(row)} ${row.category ?? ''}`
       .toLowerCase().includes(normalizedQuery)
@@ -30,6 +38,51 @@
     `${row.number} ${row.name} ${row.category ?? ''}`
       .toLowerCase().includes(normalizedQuery)
   ));
+  const checkedDraft = $derived(filtered.filter((row) => checked.has(row.id)).map((row) => row.id));
+  const checkedRemoved = $derived(visibleRemoved.filter((row) => checked.has(row.id)));
+  const batchAction = $derived(
+    selectedAction === 'restore'
+      ? (checkedRemoved.length > 0 ? 'restore' : '')
+      : (checkedDraft.length > 0 ? selectedAction : '')
+  );
+  const canApply = $derived(batchAction !== '');
+
+  function clearBatch() {
+    anchor = null;
+    checked.clear();
+    selectedAction = '';
+  }
+
+  function toggleRow(id: string, extend: boolean) {
+    anchor = toggleRange(checked, [...filtered, ...visibleRemoved], id, anchor, extend);
+  }
+
+  function checkVisible(enabled: boolean) {
+    anchor = null;
+    checked.clear();
+    if (enabled) {
+      for (const row of [...filtered, ...visibleRemoved]) checked.add(row.id);
+    }
+  }
+
+  function applyBatch() {
+    if (!canApply) return;
+    switch (batchAction) {
+      case 'restore':
+        if (!onrestore(checkedRemoved)) return;
+        break;
+      case 'remove':
+        onremove(checkedDraft);
+        break;
+      case 'event':
+      case 'regular':
+        onedit(checkedDraft, { event_slot: batchAction === 'event' });
+        break;
+      default:
+        onedit(checkedDraft, { category: batchAction.slice('category:'.length) || null });
+    }
+    clearBatch();
+  }
 
   function rowStatus(row: UnpublishedChannel): 'live' | 'new' | 'edited' {
     if (!published) return 'new';
@@ -71,29 +124,68 @@
   {:else}
     <div class="split">
       <div class="list-panel">
-        <label class="filter">
+        {const visibleCount = $derived(filtered.length + visibleRemoved.length)}
+        <label class="panel-filters">
           Search lineup
-          <input type="search" placeholder="Number, name or category" bind:value={query} />
+          <input type="search" placeholder="Number, name or category"
+            bind:value={() => query, (value) => { query = value; clearBatch(); }} />
         </label>
+        {#if visibleCount}
+          {const checkedCount = $derived(checkedDraft.length + checkedRemoved.length)}
+          {const allChecked = $derived(checkedCount === visibleCount)}
+          <div class="batch-controls">
+            <label class="check-label">
+              <input type="checkbox" checked={allChecked} indeterminate={checkedCount > 0 && !allChecked} {disabled}
+                onchange={(event) => checkVisible(event.currentTarget.checked)} />
+              Select visible
+            </label>
+            {#if checkedCount}
+              <span class="muted" role="status">{checkedCount} selected</span>
+              <select aria-label="Batch action" bind:value={() => batchAction, (value) => { selectedAction = value; }} {disabled}>
+                <option value="">Choose action</option>
+                <optgroup label="Set category" disabled={!checkedDraft.length}>
+                  <option value="category:">Clear category</option>
+                  {#each plexCategories as item (item)}
+                    <option value={`category:${item}`}>{item}</option>
+                  {/each}
+                </optgroup>
+                <optgroup label="Lineup" disabled={!checkedDraft.length}>
+                  <option value="event">Mark as event slots</option>
+                  <option value="regular">Mark as regular channels</option>
+                  <option value="remove">Remove from draft</option>
+                </optgroup>
+                <option value="restore" disabled={!checkedRemoved.length}>Restore to draft</option>
+              </select>
+              <button class="editor-button small" type="button" disabled={disabled || !canApply} onclick={applyBatch}>Apply</button>
+            {/if}
+          </div>
+        {/if}
         <div class="rows-scroll">
-          {#if !filtered.length && !visibleRemoved.length}
+          {#if !visibleCount}
             <p class="panel-message muted">No channels match.</p>
           {:else}
             {#if filtered.length}
               <ul class="rows">
                 {#each filtered as row (row.id)}
-                  {@const status = rowStatus(row)}
-                  <li>
+                  <li class={['lineup-row', { checked: checked.has(row.id) }]}>
+                    {const name = $derived(displayName(row))}
+                    <label class="row-checkbox">
+                      <input class="row-hit" type="checkbox" aria-label={`Select ${name}`} checked={checked.has(row.id)} {disabled}
+                        onclick={(event) => toggleRow(row.id, event.shiftKey)} />
+                      <span class="row-check" aria-hidden="true"></span>
+                    </label>
                     <button class="channel-row" type="button" aria-pressed={selectedId === row.id}
                       onclick={() => onselect(row.id)}>
+                      {const status = $derived(rowStatus(row))}
                       <span class="number">{row.number || '—'}</span>
                       {#if row.has_logo}
                         <img class="channel-icon" src={logoUrl(row.id)} alt="" loading="lazy" width="22" height="22"
                           onerror={hideBrokenIcon} />
                       {/if}
                       <span class="row-text">
-                        <strong>{displayName(row)}</strong>
+                        <strong>{name}</strong>
                         {#if row.category}<small>{row.category}</small>{/if}
+                        {#if row.event_slot}<small>{eventScheduleLabel(row, schedules, schedulesLoading)}</small>{/if}
                       </span>
                       {#if status === 'live'}
                         <span class="live-dot" title="Live on Plex" aria-label="Live on Plex"></span>
@@ -112,7 +204,10 @@
                 <h3>Removing from Plex ({visibleRemoved.length})</h3>
                 <ul class="rows">
                   {#each visibleRemoved as row (row.id)}
-                    <li class="removed-row">
+                    <li class="removed-row batch-row">
+                      <input class="row-hit" type="checkbox" aria-label={`Select removed channel ${row.name}`} checked={checked.has(row.id)} {disabled}
+                        onclick={(event) => toggleRow(row.id, event.shiftKey)} />
+                      <span class="row-check" aria-hidden="true"></span>
                       <span class="number">{row.number}</span>
                       {#if row.has_logo}
                         <img class="channel-icon" src={logoUrl(row.id)} alt="" loading="lazy" width="22" height="22"
@@ -121,9 +216,10 @@
                       <span class="row-text">
                         <strong>{row.name}</strong>
                         {#if row.category}<small>{row.category}</small>{/if}
+                        {#if row.event_slot}<small>{eventScheduleLabel(row, schedules, schedulesLoading)}</small>{/if}
                       </span>
                       <button class="editor-button small" type="button" {disabled}
-                        onclick={() => onrestore(row)}>Restore</button>
+                        onclick={() => { if (onrestore([row])) checked.delete(row.id); }}>Restore</button>
                     </li>
                   {/each}
                 </ul>
@@ -133,20 +229,25 @@
         </div>
       </div>
       <div class="channel-form">
-        {#if selected}
-          {@const channel = selected}
-          {@const status = rowStatus(channel)}
+        {#if channel}
+          {const publishedChannel = $derived(published?.get(channel.id))}
           <div class="inspector-header">
             {#if channel.has_logo}
               <img class="channel-icon" src={logoUrl(channel.id)} alt="" width="32" height="32"
                 onerror={hideBrokenIcon} />
             {/if}
             <div class="inspector-title">
+              {const status = $derived(rowStatus(channel))}
               <h3>{displayName(channel)}</h3>
               <p class={['status-line', { live: status === 'live', edited: status !== 'live' }]}>
                 {statusSummary(channel)}
               </p>
             </div>
+            <label class="check-label event-toggle">
+              <input type="checkbox" checked={channel.event_slot} {disabled}
+                onchange={(event) => onedit([channel.id], { event_slot: event.currentTarget.checked })} />
+              Event slot
+            </label>
           </div>
           {#if !channel.available}
             <p class="notice">This channel is missing from the source catalog. Remove it before publishing.</p>
@@ -155,12 +256,12 @@
             <label>
               Number
               <input value={channel.number} placeholder="e.g. 415" inputmode="decimal" disabled={disabled}
-                oninput={(event) => onedit(channel.id, { number: event.currentTarget.value })} />
+                oninput={(event) => onedit([channel.id], { number: event.currentTarget.value })} />
             </label>
             <label>
               Category
               <select value={channel.category ?? ''} disabled={disabled}
-                onchange={(event) => onedit(channel.id, { category: event.currentTarget.value || null })}>
+                onchange={(event) => onedit([channel.id], { category: event.currentTarget.value || null })}>
                 <option value="">None</option>
                 {#each plexCategories as item (item)}
                   <option value={item}>{item}</option>
@@ -169,13 +270,39 @@
             </label>
             <label class="display-name">
               Display name
-              <input value={channel.name_override ?? ''} placeholder={channel.provider_name} disabled={disabled}
-                oninput={(event) => onedit(channel.id, { name_override: event.currentTarget.value || null })} />
+              <input value={channel.name_override ?? ''}
+                placeholder={channel.event_slot ? 'Stable display name (required)' : channel.provider_name}
+                required={channel.event_slot} disabled={disabled}
+                oninput={(event) => onedit([channel.id], { name_override: event.currentTarget.value || null })} />
             </label>
           </div>
+          {#if channel.event_slot || publishedChannel?.event_slot}
+            <div class="event-details">
+              {#if channel.event_slot}
+                {const announcement = $derived(catalogAnnouncement(channel, schedules))}
+                <h4>{publishedChannel?.event_slot && publishedChannel.guide_id !== channel.guide_id ? 'Draft event schedule' : 'Event schedule'}</h4>
+                <p>{eventScheduleLabel(channel, schedules, schedulesLoading)}</p>
+                {#if announcement}<p class="muted">Catalog announcement · {announcement}</p>{/if}
+              {/if}
+              {#if publishedChannel?.event_slot}
+                {#if !channel.event_slot || publishedChannel.guide_id !== channel.guide_id}
+                  <h4>Source schedule for published slot</h4>
+                  <p>{eventScheduleLabel(publishedChannel, schedules, schedulesLoading)}</p>
+                {/if}
+                {#if schedules?.published_updated_at != null}
+                  <p class="muted">Published guide built {formatEventTime(schedules.published_updated_at)}</p>
+                {/if}
+              {/if}
+              {#if schedules?.guide_updated_at != null}
+                <p class="muted">Source guide imported {formatEventTime(schedules.guide_updated_at)}{schedules.stale ? ' · stale' : ''}</p>
+              {:else if schedules?.stale}
+                <p class="muted">The last guide refresh failed.</p>
+              {/if}
+            </div>
+          {/if}
           {#key channel.id}
             <GuidePicker {channel} {disabled}
-              onchange={(entry) => onedit(channel.id, {
+              onchange={(entry) => onedit([channel.id], {
                 guide_override: entry?.id ?? null,
                 guide_id: entry?.id ?? null,
                 guide_name: entry?.name ?? null,
@@ -184,7 +311,7 @@
             <ChannelTest id={channel.id} {disabled} />
           {/key}
           <button class="editor-button danger small remove" type="button" {disabled}
-            onclick={() => onremove(channel.id)}>Remove from lineup</button>
+            onclick={() => { onremove([channel.id]); checked.delete(channel.id); }}>Remove from lineup</button>
         {:else}
           <p class="muted">Select a channel to edit its number, name, category, or guide match.</p>
         {/if}
@@ -205,7 +332,6 @@
     grid-template-columns: minmax(0, 1fr);
     flex: 1;
     min-height: 0;
-    border-block-start: var(--border);
   }
   .list-panel {
     display: flex;
@@ -213,7 +339,15 @@
     min-width: 0;
     min-height: 0;
   }
-  .filter { padding: var(--space-3) var(--space-4); }
+  .batch-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    padding: 0 var(--space-3) var(--space-2);
+  }
+  .batch-controls select { width: auto; }
+  .check-label { display: flex; align-items: center; gap: var(--space-2); }
   .rows-scroll {
     flex: 1;
     min-height: 0;
@@ -227,20 +361,32 @@
     margin: 0;
   }
   .rows li { border-block-start: var(--border); }
+  .lineup-row {
+    display: flex;
+    align-items: stretch;
+    background: var(--color-surface);
+  }
+  .lineup-row.checked,
+  .lineup-row:has(.channel-row[aria-pressed=true]),
+  .lineup-row:has(.channel-row:hover),
+  .lineup-row:has(.row-hit:hover:enabled) {
+    background: var(--color-selected);
+  }
   .channel-row {
+    flex: 1;
     display: flex;
     align-items: center;
     gap: var(--space-2);
     width: 100%;
-    padding: var(--space-2) var(--space-4);
+    padding: var(--space-2) var(--space-4) var(--space-2) 0;
     border: 0;
-    background: var(--color-surface);
+    background: transparent;
     color: var(--color-text);
     text-align: start;
     cursor: pointer;
     overflow-wrap: anywhere;
+    min-width: 0;
   }
-  .channel-row:hover, .channel-row[aria-pressed=true] { background: var(--color-selected); }
   .row-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
   .row-text small { display: block; color: var(--color-muted); }
   .number {
@@ -302,6 +448,7 @@
     min-width: 0;
   }
   .inspector-title { min-width: 0; overflow-wrap: anywhere; }
+  .event-toggle { flex: none; align-self: start; margin-inline-start: auto; }
   .inspector-title h3 { font-size: 1.05rem; line-height: 1.3; }
   .status-line { font-size: var(--text-small); color: var(--color-muted); }
   .status-line.live { color: var(--color-live); }
@@ -312,6 +459,8 @@
     gap: var(--space-3);
   }
   .display-name { grid-column: 1 / -1; }
+  .event-details { display: grid; gap: 0.25rem; font-size: var(--text-small); overflow-wrap: anywhere; }
+  .event-details h4 { font-size: inherit; }
   .notice {
     padding: var(--space-2) var(--space-3);
     border-radius: var(--radius-control);
@@ -320,6 +469,9 @@
     font-size: var(--text-small);
   }
   .remove { justify-self: start; }
+  @container (inline-size < 36rem) {
+    .split { grid-template-rows: min(35dvh, 22rem) minmax(0, 1fr); }
+  }
   @container (inline-size >= 36rem) {
     .split { grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr); }
     .channel-form { border-block-start: 0; border-inline-start: var(--border); }
@@ -327,6 +479,6 @@
   @media (width >= 65rem) {
     .lineup { height: 100%; }
     .rows-scroll { max-height: none; }
-    .channel-form { overflow-y: auto; }
+    .channel-form { overflow-y: auto; scrollbar-gutter: stable; }
   }
 </style>

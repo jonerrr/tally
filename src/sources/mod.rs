@@ -1,4 +1,4 @@
 pub mod import;
 pub mod refresh;
-mod xmltv;
+pub(crate) mod xmltv;
 mod xtream;

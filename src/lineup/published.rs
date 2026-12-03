@@ -2,7 +2,9 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
+use jiff::Timestamp;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
@@ -20,6 +22,7 @@ pub struct Channel {
     pub number: String,
     pub name: String,
     pub category: Option<String>,
+    pub event_slot: bool,
     pub has_logo: bool,
     pub guide_id: Option<String>,
 }
@@ -33,17 +36,14 @@ pub struct PublishedLineup {
 pub(super) struct Publication {
     #[serde(flatten)]
     pub lineup: PublishedLineup,
-    #[serde(default)]
-    pub programs_revision: Option<String>,
+    pub programs_revision: String,
 }
 
 impl Publication {
     pub(super) fn programs_path(&self, data_dir: &Path) -> PathBuf {
-        let filename = self.programs_revision.as_ref().map_or_else(
-            || "programs.xml".into(),
-            |revision| format!("{revision}.xml"),
-        );
-        data_dir.join("published").join(filename)
+        data_dir
+            .join("published")
+            .join(format!("{}.xml", self.programs_revision))
     }
 }
 
@@ -56,10 +56,13 @@ pub struct PublishRequest {
     pub(super) expected: PublishedLineup,
 }
 
+const NO_TIMESTAMP: i64 = i64::MIN;
+
 #[derive(Clone)]
 pub struct LineupStore {
     data_dir: PathBuf,
     publication: Arc<RwLock<Option<Arc<Publication>>>>,
+    guide_updated_at: Arc<AtomicI64>,
     update_lock: Arc<Mutex<()>>,
 }
 
@@ -68,23 +71,33 @@ impl LineupStore {
         let publication = match File::open(data_dir.join("published/lineup.json")) {
             Ok(file) => {
                 let publication: Publication = serde_json::from_reader(BufReader::new(file))?;
-                if let Some(revision) = &publication.programs_revision {
-                    Uuid::parse_str(revision)?;
-                }
+                Uuid::parse_str(&publication.programs_revision)?;
                 Some(Arc::new(publication))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
+        let guide_updated_at = publication
+            .as_ref()
+            .and_then(|publication| file_modified_seconds(&publication.programs_path(&data_dir)))
+            .unwrap_or(NO_TIMESTAMP);
         Ok(Self {
             data_dir,
             publication: Arc::new(RwLock::new(publication)),
+            guide_updated_at: Arc::new(AtomicI64::new(guide_updated_at)),
             update_lock: Arc::new(Mutex::new(())),
         })
     }
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn guide_updated_at(&self) -> Option<i64> {
+        match self.guide_updated_at.load(Ordering::Relaxed) {
+            NO_TIMESTAMP => None,
+            timestamp => Some(timestamp),
+        }
     }
 
     pub async fn read(&self) -> Option<LineupSnapshot> {
@@ -114,6 +127,9 @@ impl LineupStore {
                 request,
             )?;
             *store.publication.blocking_write() = Some(Arc::new(publication));
+            store
+                .guide_updated_at
+                .store(Timestamp::now().as_second(), Ordering::Relaxed);
             let published = store.data_dir.join("published");
             if let Err(error) = File::open(published).and_then(|dir| dir.sync_all()) {
                 eprintln!("Could not sync the publication directory: {error}");
@@ -133,7 +149,13 @@ impl LineupStore {
             let publication = store.publication.blocking_read().clone();
             match publication {
                 Some(publication) => {
-                    publishing::refresh_published_guide(&store.data_dir, &publication)
+                    let count = publishing::refresh_published_guide(&store.data_dir, &publication)?;
+                    if count.is_some() {
+                        store
+                            .guide_updated_at
+                            .store(Timestamp::now().as_second(), Ordering::Relaxed);
+                    }
+                    Ok(count)
                 }
                 None => Ok(None),
             }
@@ -203,4 +225,9 @@ impl std::ops::Deref for LineupSnapshot {
     fn deref(&self) -> &Self::Target {
         &self.0.lineup
     }
+}
+
+fn file_modified_seconds(path: &Path) -> Option<i64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    Timestamp::try_from(modified).ok().map(Timestamp::as_second)
 }

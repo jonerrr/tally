@@ -1,10 +1,12 @@
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use axum::extract::{Path as RoutePath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use jiff::Timestamp;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -22,6 +24,7 @@ pub fn router() -> Router<AppState> {
         .route("/catalog", get(catalog))
         .route("/categories", get(categories))
         .route("/guide-entries", get(guide_entries))
+        .route("/event-schedules", post(event_schedules))
         .route("/images/channels/{id}", get(channel_logo))
         .route("/channel-test", post(test_channel))
         .route("/unpublished", put(save_unpublished))
@@ -121,6 +124,89 @@ async fn categories(State(app): State<AppState>) -> ApiResult {
 
 async fn guide_entries(State(app): State<AppState>, Query(query): Query<GuideQuery>) -> ApiResult {
     database(&app, move |path| catalog::search_guide(path, &query.q)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventScheduleRequest {
+    guide_ids: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ScheduledEvent {
+    start: i64,
+    stop: i64,
+    title: String,
+}
+
+async fn event_schedules(
+    State(app): State<AppState>,
+    Json(request): Json<EventScheduleRequest>,
+) -> ApiResult {
+    if request.guide_ids.len() > 512 {
+        return Err(api_error(
+            UserError("Too many guide IDs requested".into()).into(),
+        ));
+    }
+    let published_at = app.store.guide_updated_at();
+    let guide_interval = app.guide_interval;
+    database(&app, move |path| {
+        let mut connection = catalog::open_read_only(path)?;
+        let transaction = connection.transaction()?;
+        let (updated_at, failed): (Option<i64>, bool) = transaction
+            .query_row(
+                "SELECT guide_updated_at, guide_refresh_failed FROM state WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let now = Timestamp::now().as_second();
+        let stale = failed
+            || guide_interval.is_some_and(|interval| {
+                updated_at.is_some_and(|time| now - time > interval.as_secs() as i64 * 2)
+            });
+        let mut schedules = HashMap::new();
+        {
+            let mut lookup = transaction.prepare(
+                "SELECT channel.guide_id, program.start, program.stop, program.title
+                 FROM guide_channels AS channel
+                 LEFT JOIN guide_programmes AS program
+                   ON program.guide_id = channel.guide_id AND program.stop > ?2
+                 WHERE channel.guide_id = ?1
+                 ORDER BY program.start LIMIT 1",
+            )?;
+            for id in request.guide_ids {
+                if schedules.contains_key(&id) {
+                    continue;
+                }
+                let row = lookup
+                    .query_row(rusqlite::params![&id, now], |row| {
+                        let start: Option<i64> = row.get(1)?;
+                        let stop: Option<i64> = row.get(2)?;
+                        let title: Option<String> = row.get(3)?;
+                        Ok(match (start, stop, title) {
+                            (Some(start), Some(stop), Some(title)) => {
+                                Some(ScheduledEvent { start, stop, title })
+                            }
+                            _ => None,
+                        })
+                    })
+                    .optional()?;
+                if let Some(program) = row {
+                    schedules.insert(id, program);
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(json!({
+            "guide_updated_at": updated_at,
+            "published_updated_at": published_at,
+            "stale": stale,
+            "schedules": schedules,
+        }))
+    })
+    .await
 }
 
 #[derive(Deserialize)]

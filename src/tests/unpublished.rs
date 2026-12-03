@@ -14,8 +14,8 @@ fn unpublished_lineup_preserves_numbers_and_overrides_and_reports_unavailable_st
            ('news.default', 'Original News', 'original news', 'news.default');",
     ).unwrap();
     let selection = json!({ "channels": [
-        {"id":"news","number":"101","name":"News","guide_id":"news.override","category":"News"},
-        {"id":"event","number":"104.1"},
+        {"id":"news","number":"101", "event_slot":false,"name":"News","guide_id":"news.override","category":"News"},
+        {"id":"event","number":"104.1", "event_slot":false},
     ]});
     let saved = save(directory.path(), serde_json::from_value(selection).unwrap()).unwrap();
     assert_eq!(saved.len(), 2);
@@ -23,8 +23,8 @@ fn unpublished_lineup_preserves_numbers_and_overrides_and_reports_unavailable_st
     assert!(saved.iter().all(|channel| channel.available));
 
     let invalid = json!({ "channels": [
-        {"id":"news","number":"101"},
-        {"id":"missing","number":"104"},
+        {"id":"news","number":"101", "event_slot":false},
+        {"id":"missing","number":"104", "event_slot":false},
     ]});
     let err = save(directory.path(), serde_json::from_value(invalid).unwrap()).unwrap_err();
     assert!(err.is::<UserError>());
@@ -58,7 +58,7 @@ fn unpublished_lineup_preserves_numbers_and_overrides_and_reports_unavailable_st
 #[test]
 fn rejects_duplicate_numbers_even_when_they_use_different_padding() {
     let selection: Selection = serde_json::from_value(json!({ "channels": [
-        {"id":"first","number":"9.1"}, {"id":"second","number":"009.01"},
+        {"id":"first","number":"9.1", "event_slot":false}, {"id":"second","number":"009.01", "event_slot":false},
     ]}))
     .unwrap();
     let err = validate(&selection).unwrap_err();
@@ -68,9 +68,19 @@ fn rejects_duplicate_numbers_even_when_they_use_different_padding() {
 #[test]
 fn rejects_unsupported_plex_categories() {
     let selection: Selection = serde_json::from_value(json!({ "channels": [
-        {"id":"first","number":"10","category":"Documentary"},
+        {"id":"first","number":"10", "event_slot":false,"category":"Documentary"},
     ]}))
     .unwrap();
     let err = validate(&selection).unwrap_err();
+    assert!(err.is::<UserError>());
+}
+
+#[test]
+fn rejects_event_slot_without_display_name() {
+    let missing: Selection = serde_json::from_value(json!({ "channels": [
+        {"id":"first","number":"10","event_slot":true},
+    ]}))
+    .unwrap();
+    let err = validate(&missing).unwrap_err();
     assert!(err.is::<UserError>());
 }

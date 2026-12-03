@@ -7,6 +7,7 @@ export type CatalogChannel = {
   id: string;
   name: string;
   category: string;
+  suggested_category: PlexCategory | null;
   guide_id: string | null;
   guide_name: string | null;
   guide_ambiguous: boolean;
@@ -25,6 +26,7 @@ export type UnpublishedChannel = {
   name_override: string | null;
   group: string | null;
   category: string | null;
+  event_slot: boolean;
   available: boolean;
   has_logo: boolean;
   guide_id: string | null;
@@ -45,10 +47,20 @@ export type PublishedChannel = {
   number: string;
   name: string;
   category: string | null;
+  event_slot: boolean;
   has_logo: boolean;
   guide_id: string | null;
 };
 export type PublishedLineup = { channels: PublishedChannel[] };
+
+export type ScheduledEvent = { start: number; stop: number; title: string };
+
+export type EventSchedules = {
+  guide_updated_at: number | null;
+  published_updated_at: number | null;
+  stale: boolean;
+  schedules: Record<string, ScheduledEvent | null | undefined>;
+};
 
 export type ChangedChannel = {
   channel: UnpublishedChannel;
@@ -151,6 +163,7 @@ export function selection(channels: UnpublishedChannel[]) {
       number: row.number.trim(),
       name: row.name_override?.trim() || null,
       category: row.category || null,
+      event_slot: row.event_slot,
       guide_id: row.guide_override
     }))
   };
@@ -164,8 +177,8 @@ export function displayName(row: UnpublishedChannel) {
 
 export function publication(channels: UnpublishedChannel[]): PublishedLineup {
   return {
-    channels: channels.map(({ id, number, category, has_logo, guide_id, name }) => ({
-      id, number, category, has_logo, guide_id, name
+    channels: channels.map(({ id, number, category, event_slot, has_logo, guide_id, name }) => ({
+      id, number, category, event_slot, has_logo, guide_id, name
     }))
   };
 }
@@ -175,6 +188,7 @@ export function channelChanges(row: UnpublishedChannel, previous: PublishedChann
   if (previous.number !== row.number.trim()) fields.push('Number');
   if (previous.name !== displayName(row)) fields.push('Name');
   if (previous.category !== (row.category || null)) fields.push('Category');
+  if (previous.event_slot !== row.event_slot) fields.push('Event slot');
   if (previous.guide_id !== row.guide_id) fields.push('Guide');
   if (previous.has_logo !== row.has_logo) fields.push('Logo');
   return fields;
@@ -223,8 +237,63 @@ export function computeDiff(
 }
 
 export function nextNumber(channels: UnpublishedChannel[]) {
-  const numbers = channels
-    .map(({ number }) => Number(number.split('.')[0]))
-    .filter(Number.isSafeInteger);
-  return String(Math.max(0, ...numbers) + 1);
+  let maximum = 0n;
+  for (const { number } of channels) {
+    const major = number.trim().split('.')[0];
+    if (/^\d+$/.test(major)) {
+      const value = BigInt(major);
+      if (value > maximum) maximum = value;
+    }
+  }
+  return maximum + 1n;
+}
+
+export function channelNumberKey(number: string) {
+  const trimmed = number.trim();
+  const dot = trimmed.indexOf('.');
+  const major = dot < 0 ? trimmed : trimmed.slice(0, dot);
+  const minor = dot < 0 ? '0' : trimmed.slice(dot + 1);
+  return `${major.replace(/^0+/, '')}.${minor.replace(/^0+/, '')}`;
+}
+
+const eventSlotPattern = /^\s*([^:]+?\d{1,3})\s*:\s*(.*)$/u;
+
+export function eventSlotName(row: UnpublishedChannel) {
+  return row.provider_name.match(eventSlotPattern)?.[1].trim() || `Event slot ${row.number}`;
+}
+
+const eventTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+
+export function formatEventTime(seconds: number) {
+  return eventTime.format(seconds * 1000);
+}
+
+type EventChannel = { guide_id: string | null; guide_status?: GuideStatus };
+
+export function eventScheduleLabel(row: EventChannel, data: EventSchedules | null, loading = false) {
+  if (row.guide_status && row.guide_status !== 'matched') return guideLabels[row.guide_status];
+  if (!row.guide_id) return 'Guide unmapped';
+  if (data === null) return loading ? 'Loading schedule…' : 'Guide schedule unavailable';
+  if (data.guide_updated_at == null) return 'Guide schedule unavailable';
+  if (!Object.hasOwn(data.schedules, row.guide_id)) return loading ? 'Loading schedule…' : 'Guide entry missing';
+  const event = data.schedules[row.guide_id];
+  const now = Date.now() / 1000;
+  if (!event || event.stop <= now) return data.stale ? 'No event listed in the last guide' : 'No event listed';
+  const state = event.start <= now ? 'Scheduled now' : 'Upcoming';
+  return `${state} · ${event.title} · ${formatEventTime(event.start)}${data.stale ? ' · stale guide' : ''}`;
+}
+
+export function catalogAnnouncement(row: UnpublishedChannel, data: EventSchedules | null) {
+  const title = row.provider_name.match(eventSlotPattern)?.[2].trim();
+  if (!title) return null;
+  const normalized = title.replace(/\s+/g, ' ').replace(/[.!:]+$/u, '').trimEnd();
+  if (
+    /^(?:no (?:scheduled )?event|no event today|signing off)$/i.test(normalized)
+    || /^live in \d+\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?:[^a-z]|$)/i.test(normalized)
+  ) {
+    return null;
+  }
+  const scheduled = row.guide_id && Object.hasOwn(data?.schedules ?? {}, row.guide_id)
+    ? data?.schedules[row.guide_id]?.title : null;
+  return scheduled && title.toLowerCase().includes(scheduled.toLowerCase()) ? null : title;
 }

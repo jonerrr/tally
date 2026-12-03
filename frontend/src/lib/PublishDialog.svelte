@@ -1,10 +1,12 @@
 <script lang="ts">
-  import { displayName, type LineupDiff } from './editor';
+  import { displayName, eventScheduleLabel, type EventSchedules, type LineupDiff } from './editor';
 
-  let { open, diff, disabled, canPublish, onclose, onconfirm }:
+  let { open, diff, schedules, schedulesLoading, disabled, canPublish, onclose, onconfirm }:
     {
       open: boolean;
       diff: LineupDiff;
+      schedules: EventSchedules | null;
+      schedulesLoading: boolean;
       disabled: boolean;
       canPublish: boolean;
       onclose: () => void;
@@ -36,7 +38,10 @@
             {#each diff.added as row (row.id)}
               <li>
                 <span class="number">{row.number}</span>
-                <span>{displayName(row)}</span>
+                <span>
+                  {displayName(row)}
+                  {#if row.event_slot}<small class="muted">{eventScheduleLabel(row, schedules, schedulesLoading)}</small>{/if}
+                </span>
                 {#if row.category}<span class="muted">{row.category}</span>{/if}
               </li>
             {/each}
@@ -48,17 +53,18 @@
         <section>
           <h3>Changing ({diff.changed.length})</h3>
           <ul>
-            {#each diff.changed as item (item.channel.id)}
-              {@const nextName = displayName(item.channel)}
-              {@const nextNumber = item.channel.number.trim()}
+            {#each diff.changed as { channel, previous, fields } (channel.id)}
               <li>
+                {const nextName = $derived(displayName(channel))}
+                {const nextNumber = $derived(channel.number.trim())}
                 <span class="number">
-                  {item.previous.number !== nextNumber ? `${item.previous.number} → ` : ''}{nextNumber}
+                  {previous.number !== nextNumber ? `${previous.number} → ` : ''}{nextNumber}
                 </span>
                 <span>
-                  {item.previous.name !== nextName ? `${item.previous.name} → ` : ''}{nextName}
+                  {previous.name !== nextName ? `${previous.name} → ` : ''}{nextName}
+                  {#if channel.event_slot}<small class="muted">{eventScheduleLabel(channel, schedules, schedulesLoading)}</small>{/if}
                 </span>
-                <span class="muted">{item.fields.join(', ')}</span>
+                <span class="muted">{fields.join(', ')}</span>
               </li>
             {/each}
           </ul>
@@ -94,6 +100,7 @@
 </dialog>
 
 <style>
+  small { display: block; }
   dialog {
     margin: auto;
     padding: 0;

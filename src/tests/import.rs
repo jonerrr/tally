@@ -25,7 +25,8 @@ fn bad_guides_preserve_the_last_guide_without_blocking_catalog_updates() {
         ]"#;
     ingest_catalog(data.path(), live_catalog(first, "fake-old-credential")).unwrap();
     assert!(catalog::catalog_ready(&catalog::open_read_only(data.path()).unwrap()).unwrap());
-    ingest_guide(data.path(), &guides, gzip(&guides, guide)).unwrap();
+    let interval = Duration::from_secs(6 * 3600);
+    ingest_guide(data.path(), &guides, gzip(&guides, guide), interval).unwrap();
     let before = list(data.path());
     assert_eq!(before.len(), 3);
     assert_eq!(before[0]["id"], "11");
@@ -37,6 +38,7 @@ fn bad_guides_preserve_the_last_guide_without_blocking_catalog_updates() {
             data.path(),
             &guides,
             download_bytes(&guides, b"<tv><channel id='news'>"),
+            interval,
         )
         .is_err()
     );
@@ -49,24 +51,20 @@ fn bad_guides_preserve_the_last_guide_without_blocking_catalog_updates() {
 }
 
 #[test]
-fn guide_search_and_auto_matching_normalize_legacy_and_imported_names() {
+fn guide_search_and_auto_matching_normalize_imported_names() {
     let data = tempfile::tempdir().unwrap();
     let path = data.path();
-    let legacy = rusqlite::Connection::open(path.join("catalog.sqlite3")).unwrap();
-    legacy
-        .execute_batch(
-            "CREATE TABLE guide_channels (guide_id TEXT PRIMARY KEY, name TEXT NOT NULL);
-             INSERT INTO guide_channels VALUES ('ÉMISSION.FR', 'Émission    locale');",
-        )
-        .unwrap();
-    drop(legacy);
     catalog::init(path).unwrap();
-    assert_localized_guide_search(path);
-
     let guides = path.join("guides");
     fs::create_dir(&guides).unwrap();
     let guide = "<tv><channel id='ÉMISSION.FR'><display-name>Émission    locale</display-name></channel></tv>";
-    ingest_guide(path, &guides, download_bytes(&guides, guide.as_bytes())).unwrap();
+    ingest_guide(
+        path,
+        &guides,
+        download_bytes(&guides, guide.as_bytes()),
+        Duration::from_secs(6 * 3600),
+    )
+    .unwrap();
     assert_localized_guide_search(path);
 
     let streams = r#"[{"stream_id":11,"name":"Émission    locale"}]"#;
@@ -82,6 +80,146 @@ fn assert_localized_guide_search(path: &Path) {
         let results = serde_json::to_value(entries).unwrap();
         assert_eq!(results[0]["id"], "ÉMISSION.FR");
     }
+}
+
+#[test]
+fn indexes_real_event_titles_and_retains_them_after_an_empty_or_malformed_guide() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path();
+    let db = catalog::init(path).unwrap();
+    let guides = path.join("guides");
+    fs::create_dir(&guides).unwrap();
+    let guide = br#"<tv>
+        <channel id="sports"><display-name>Sports</display-name></channel>
+        <channel id="sports"/>
+        <programme channel="sports" start="20990101000000 +0000" stop="20990101010000 +0000"><title> No  Event Today </title></programme>
+        <programme channel="sports" start="20990101010000 +0000" stop="20990101020000 +0000"><title>Live in 1 hour</title></programme>
+        <programme channel="sports" start="20981231210000 -0500" stop="20990101040000 +00:00"><title>Game &amp; highlights</title></programme>
+        <programme channel="sports" start="20000101040000 +0000" stop="20000101050000 +0000"><title>Expired game</title></programme>
+        <programme channel="sports" start="20990101040000 +0000" stop="20990101050000 +0000"><title>Signing Off</title></programme>
+    </tv>"#;
+    let interval = Duration::from_secs(6 * 3600);
+    ingest_guide(path, &guides, gzip(&guides, guide), interval).unwrap();
+
+    let indexed = || {
+        let mut query = db
+            .prepare("SELECT start, title FROM guide_programmes")
+            .unwrap();
+        query
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let expected = vec![(
+        "2099-01-01T02:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second(),
+        "Game & highlights".to_owned(),
+    )];
+    assert_eq!(indexed(), expected);
+    for bad in [
+        b"<tv><channel id='sports'/></tv>".as_slice(),
+        b"<tv><channel id='sports'/><programme channel='sports'>",
+    ] {
+        assert!(ingest_guide(path, &guides, gzip(&guides, bad), interval).is_err());
+        assert_eq!(indexed(), expected);
+    }
+    assert_eq!(fs::read_dir(&guides).unwrap().count(), 1);
+}
+
+#[test]
+fn catalog_suggests_categories_only_for_clear_group_or_name_matches() {
+    let data = tempfile::tempdir().unwrap();
+    let db = catalog::init(data.path()).unwrap();
+    db.execute_batch(
+        "INSERT INTO source_channels VALUES
+        ('1', 1, 'Game Pass 01', 'NFL Game Pass 🏈', 'game pass 01', 'nfl game pass 🏈', '', NULL, 'https://example/1'),
+        ('2', 2, 'BBC News HD', 'UK', 'bbc news hd', 'uk', '', NULL, 'https://example/2'),
+        ('3', 3, 'Independent', 'Sports & Movies', 'independent', 'sports & movies', '', NULL, 'https://example/3'),
+        ('4', 4, 'Independent', 'UK', 'independent', 'uk', '', NULL, 'https://example/4');"
+    ).unwrap();
+    let rows =
+        serde_json::to_value(catalog::search(data.path(), "", None, 0, 10).unwrap()).unwrap();
+    assert_eq!(rows["channels"][0]["suggested_category"], "Sports");
+    assert_eq!(rows["channels"][1]["suggested_category"], "News");
+    assert!(rows["channels"][2]["suggested_category"].is_null());
+    assert!(rows["channels"][3]["suggested_category"].is_null());
+}
+
+#[test]
+fn rejects_incompatible_database_schema_version() {
+    let data = tempfile::tempdir().unwrap();
+    let legacy = rusqlite::Connection::open(data.path().join("catalog.sqlite3")).unwrap();
+    legacy
+        .execute_batch("CREATE TABLE state (id INTEGER PRIMARY KEY); PRAGMA user_version = 1;")
+        .unwrap();
+    drop(legacy);
+    assert!(catalog::init(data.path()).is_err());
+}
+
+#[test]
+fn lenient_title_parsing_and_bounded_programme_indexing() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path();
+    let db = catalog::init(path).unwrap();
+    let guides = path.join("guides");
+    fs::create_dir(&guides).unwrap();
+
+    let now = Timestamp::now().as_second();
+    let fmt = |offset_secs: i64| {
+        Timestamp::from_second(now + offset_secs)
+            .unwrap()
+            .strftime("%Y%m%d%H%M%S +0000")
+            .to_string()
+    };
+
+    let guide = format!(
+        "<tv>
+        <channel id='sports'><display-name>Sports</display-name></channel>
+        <programme channel='sports' start='{}' stop='{}'><title>Live in 1h</title></programme>
+        <programme channel='sports' start='{}' stop='{}'><title>Live in 30m</title></programme>
+        <programme channel='sports' start='{}' stop='{}'><title><b>Team&nbsp;A</b> &amp; Team B</title></programme>
+        <programme channel='sports' start='{}' stop='{}'><title>Live in 4K</title></programme>
+        <programme channel='sports' start='{}' stop='{}'><title>Later post-horizon</title></programme>
+        <programme channel='sports' start='{}' stop='{}'><title>Earliest post-horizon</title></programme>
+        </tv>",
+        fmt(60),
+        fmt(120),
+        fmt(180),
+        fmt(240),
+        fmt(300),
+        fmt(360),
+        fmt(400),
+        fmt(460),
+        fmt(200_000),
+        fmt(203_600),
+        fmt(150_000),
+        fmt(153_600),
+    );
+    ingest_guide(
+        path,
+        &guides,
+        gzip(&guides, guide.as_bytes()),
+        Duration::from_secs(6 * 3600),
+    )
+    .unwrap();
+
+    let mut query = db
+        .prepare("SELECT title FROM guide_programmes ORDER BY start")
+        .unwrap();
+    let titles = query
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        titles,
+        vec!["Team A & Team B", "Live in 4K", "Earliest post-horizon"]
+    );
 }
 
 fn list(data: &Path) -> Vec<serde_json::Value> {

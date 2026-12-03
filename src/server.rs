@@ -1,6 +1,7 @@
 use std::env;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use axum::Router;
 use axum::http::{StatusCode, header};
@@ -25,6 +26,7 @@ pub struct AppState {
     pub images: Images,
     pub device_id: String,
     pub tuner_count: usize,
+    pub guide_interval: Option<Duration>,
 }
 
 pub fn tuner_router(app: AppState) -> Router {
@@ -80,6 +82,9 @@ pub async fn serve(data_dir: PathBuf) -> Result<()> {
     let device_id = store.device_id()?;
 
     let tuner = Tuner::new(ffmpeg, tuner_count)?;
+    let guide_interval = refresh
+        .as_ref()
+        .and_then(sources::refresh::Schedule::guide_interval);
     let app = AppState {
         store: store.clone(),
         tuner: tuner.clone(),
@@ -87,6 +92,7 @@ pub async fn serve(data_dir: PathBuf) -> Result<()> {
         images,
         device_id,
         tuner_count,
+        guide_interval,
     };
     let web = if let Some(bind) = optional_env("WEB_BIND_ADDR")? {
         let bind: SocketAddr = bind.parse()?;

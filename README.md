@@ -20,6 +20,7 @@ The server imports at startup and then refreshes every six hours by default. The
 | `XTREAM_SKIP_XMLTV`        | `false`                | Set to `true` to import channels while keeping any existing guide.                  |
 | `XMLTV_URL`                | Provider's `xmltv.php` | Override the upstream guide URL.                                                    |
 | `REFRESH_INTERVAL_MINUTES` | `360`                  | Minutes between import attempts.                                                    |
+| `GUIDE_REFRESH_INTERVAL_MINUTES` | Catalog interval | Set a separate XMLTV refresh interval in minutes.                                     |
 | `DATA_DIR`                 | `data`                 | SQLite catalog, guide files, and published lineup.                                  |
 | `BIND_ADDR`                | `127.0.0.1:5004`       | Tuner listen address.                                                               |
 | `TUNER_URL`                | Local loopback origin  | Origin advertised to Plex for tuner and playback requests.                          |
@@ -47,6 +48,10 @@ For frontend development, start `mise run dev:backend` in one terminal. Once the
 ## Edit and publish
 
 Add channels from the catalog on the left and configure their numbers, display names, Plex categories (`News`, `Sports`, `Movie`, `Series`, `Kids`), and guide matches in your lineup on the right. Guide matching uses the provider's XMLTV ID when available, then a unique exact name. Select **Save** to keep draft edits, or **Publish** to review the changes going to Plex and make them live. Each playback test uses one tuner slot while it checks transport startup and audio compatibility.
+
+Newly added channels get a category suggestion when the provider group or channel name indicates one clearly. You can change or clear it. Use the checkboxes in the catalog to add several channels at once, or in your lineup to update categories, mark event slots, remove channels, or restore removals together.
+
+Mark a channel as an **Event slot** when its listings change with individual games. The editor shows the current or next XMLTV event, and a matched slot can remain in the published guide between games. Catalog announcements appear in the editor when available. Event exports omit expired listings and known provider status messages.
 
 Publishing an empty draft clears an existing tuner lineup. If another editor changes the draft or published lineup during review, reload the editor and review again. A playback test reports unverified audio when FFprobe cannot inspect the stream.
 

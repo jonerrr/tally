@@ -23,6 +23,7 @@ struct SelectedChannel {
     name: Option<String>,
     guide_id: Option<String>,
     category: Option<String>,
+    event_slot: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -32,6 +33,7 @@ pub struct UnpublishedChannel {
     pub(super) name: String,
     group: Option<String>,
     pub(super) category: Option<String>,
+    pub(super) event_slot: bool,
     pub(super) available: bool,
     pub(super) has_logo: bool,
     pub(super) guide_id: Option<String>,
@@ -61,7 +63,7 @@ pub fn save(data_dir: &Path, selection: Selection) -> crate::Result<Vec<Unpublis
 
 pub(crate) fn current_selection(connection: &Connection) -> crate::Result<Selection> {
     let mut query = connection.prepare(
-        "SELECT channel_id, number, name_override, guide_override, category
+        "SELECT channel_id, number, name_override, guide_override, category, event_slot
          FROM unpublished_channels ORDER BY position",
     )?;
     let channels = query
@@ -72,6 +74,7 @@ pub(crate) fn current_selection(connection: &Connection) -> crate::Result<Select
                 name: row.get(2)?,
                 guide_id: row.get(3)?,
                 category: row.get(4)?,
+                event_slot: row.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -90,8 +93,8 @@ pub(super) fn replace(
     connection.execute("DELETE FROM unpublished_channels", [])?;
     {
         let mut insert = connection.prepare(
-            "INSERT INTO unpublished_channels (position, channel_id, number, name_override, original_name, guide_override, category)
-             SELECT ?1, id, ?2, ?3, name, ?4, ?5 FROM source_channels WHERE id = ?6",
+            "INSERT INTO unpublished_channels (position, channel_id, number, name_override, original_name, guide_override, category, event_slot)
+             SELECT ?1, id, ?2, ?3, name, ?4, ?5, ?6 FROM source_channels WHERE id = ?7",
         )?;
         for (index, channel) in selection.channels.iter().enumerate() {
             let inserted = insert.execute(params![
@@ -100,6 +103,7 @@ pub(super) fn replace(
                 channel.name,
                 channel.guide_id,
                 channel.category,
+                channel.event_slot,
                 channel.id
             ])?;
             if inserted == 0 {
@@ -131,7 +135,7 @@ pub(crate) fn load(connection: &Connection) -> crate::Result<Vec<UnpublishedChan
                 channel.group_name, channel.id IS NOT NULL AS available,
                 CASE WHEN selection.guide_override IS NULL THEN {AUTO_GUIDE}
                      ELSE NULLIF(selection.guide_override, '') END AS guide_id,
-                selection.category, channel.logo IS NOT NULL AS has_logo,
+                selection.category, selection.event_slot, channel.logo IS NOT NULL AS has_logo,
                 selection.name_override, selection.guide_override,
                 COALESCE(channel.name, selection.original_name) AS provider_name,
                 selection.guide_override IS NULL AND exact.guide_id IS NULL
@@ -143,7 +147,8 @@ pub(crate) fn load(connection: &Connection) -> crate::Result<Vec<UnpublishedChan
         )
         SELECT selected.channel_id, selected.number, selected.display_name, selected.group_name, selected.available,
                selected.guide_id, guide.name, guide.guide_id IS NOT NULL, selected.category, selected.has_logo,
-               selected.name_override, selected.guide_override, selected.provider_name, selected.ambiguous
+               selected.name_override, selected.guide_override, selected.provider_name, selected.ambiguous,
+               selected.event_slot
         FROM selected
         LEFT JOIN guide_channels AS guide ON guide.guide_id = selected.guide_id
         ORDER BY selected.position"
@@ -165,6 +170,7 @@ pub(crate) fn load(connection: &Connection) -> crate::Result<Vec<UnpublishedChan
                 name: row.get(2)?,
                 group: row.get(3)?,
                 category: row.get(8)?,
+                event_slot: row.get(14)?,
                 available: row.get(4)?,
                 has_logo: row.get(9)?,
                 guide_id,
@@ -215,6 +221,13 @@ fn validate(selection: &Selection) -> crate::Result<()> {
         {
             return Err(UserError(format!(
                 "Channel {} has a blank display name",
+                channel.number
+            ))
+            .into());
+        }
+        if channel.event_slot && channel.name.is_none() {
+            return Err(UserError(format!(
+                "Give event slot {} a stable display name",
                 channel.number
             ))
             .into());

@@ -11,10 +11,32 @@ fn copies_only_selected_programs_and_keeps_metadata() {
     let input = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><tv>\
         <programme start=\"20261130120000 +0000\" channel=\"one\"><title>Caf\xe9 &amp; News</title><category>News</category></programme>\
         <programme start=\"20261130120000 +0000\" channel=\"other\"><title>Unselected</title></programme></tv>";
-    let selected = [("one", vec![("201", None), ("402", Some("News"))])].into();
+    let selected = [(
+        "one",
+        vec![
+            ProgramTarget {
+                number: "201",
+                category: None,
+                event_slot: false,
+            },
+            ProgramTarget {
+                number: "402",
+                category: Some("News"),
+                event_slot: false,
+            },
+        ],
+    )]
+    .into();
     let mut output = Vec::new();
-    let result = copy_programs(&input[..], &mut output, &selected).unwrap();
-    assert_eq!(result, (HashSet::from(["201", "402"]), 2));
+    let result = copy_programs(
+        &input[..],
+        &mut output,
+        &selected,
+        Timestamp::now().as_second(),
+    )
+    .unwrap();
+    assert_eq!(result.covered, HashSet::from(["201", "402"]));
+    assert_eq!(result.total, 2);
     let output = String::from_utf8(output).unwrap();
     assert!(output.contains("channel=\"201\""));
     assert!(output.contains("channel=\"402\""));
@@ -60,7 +82,7 @@ fn injects_plex_category_only_when_missing_and_preserves_on_refresh() {
     crate::lineup::unpublished::save(
         path,
         serde_json::from_str(
-            r#"{"channels":[{"id":"g1","number":"201","category":"Sports"},{"id":"g2","number":"202","category":"Sports"}]}"#,
+            r#"{"channels":[{"id":"g1","number":"201", "event_slot":false,"category":"Sports"},{"id":"g2","number":"202", "event_slot":false,"category":"Sports"}]}"#,
         )
         .unwrap(),
     )
@@ -130,8 +152,10 @@ fn a_failed_guide_build_leaves_the_previous_publication_current() {
     fs::write(&archive, b"<tv><channel id=\"news\"><display-name>News</display-name></channel><programme start=\"20261130120000 +0000\" channel=\"news\"><title>Today</title></programme></tv>").unwrap();
     crate::lineup::unpublished::save(
         path,
-        serde_json::from_str(r#"{"channels":[{"id":"news","number":"401","category":"News"}]}"#)
-            .unwrap(),
+        serde_json::from_str(
+            r#"{"channels":[{"id":"news","number":"401", "event_slot":false,"category":"News"}]}"#,
+        )
+        .unwrap(),
     )
     .unwrap();
     let (lineup, report) = publish_saved(path).unwrap();
@@ -188,7 +212,7 @@ fn refresh_uses_published_guide_ids_and_replaces_only_the_listings() {
     crate::lineup::unpublished::save(
         path,
         serde_json::from_str(
-            r#"{"channels":[{"id":"news","number":"401"},{"id":"local","number":"402"}]}"#,
+            r#"{"channels":[{"id":"news","number":"401", "event_slot":false},{"id":"local","number":"402", "event_slot":false}]}"#,
         )
         .unwrap(),
     )
@@ -201,8 +225,10 @@ fn refresh_uses_published_guide_ids_and_replaces_only_the_listings() {
     // Editing the unpublished draft must not affect guide refresh for the published lineup.
     crate::lineup::unpublished::save(
         path,
-        serde_json::from_str(r#"{"channels":[{"id":"news","number":"499","guide_id":"west"}]}"#)
-            .unwrap(),
+        serde_json::from_str(
+            r#"{"channels":[{"id":"news","number":"499", "event_slot":false,"guide_id":"west"}]}"#,
+        )
+        .unwrap(),
     )
     .unwrap();
     fs::write(&archive, b"<tv><programme channel='east'><title>Today</title></programme><programme channel='west'><title>West feed</title></programme></tv>").unwrap();
@@ -222,4 +248,68 @@ fn refresh_uses_published_guide_ids_and_replaces_only_the_listings() {
     .unwrap();
     assert!(refresh_published_guide(path, &lineup).is_err());
     assert_eq!(fs::read_to_string(&programs_path).unwrap(), updated);
+}
+
+#[test]
+fn healthy_guide_can_clear_an_idle_event_lineup_without_changing_channel_identity() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path();
+    let db = catalog::init(path).unwrap();
+    let revision = Uuid::new_v4();
+    db.execute(
+        "INSERT INTO state (id, catalog_imported, guide_revision) VALUES (1, 1, ?1)",
+        [revision.to_string()],
+    )
+    .unwrap();
+    db.execute_batch(
+        "INSERT INTO source_channels VALUES ('slot', 1, 'Slot 01: Provider Announcement', 'Sports', 'slot 01: provider announcement', 'sports', 'slot', NULL, 'http://example/1');
+         INSERT INTO guide_channels VALUES ('slot', 'Slot', 'slot', 'slot');"
+    ).unwrap();
+    unpublished::save(
+        path,
+        serde_json::from_str(
+            r#"{"channels":[{"id":"slot","number":"301","name":"Slot 01","event_slot":true}]}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    fs::create_dir(path.join("guides")).unwrap();
+    let archive = path.join("guides").join(format!("{revision}.xmltv"));
+    fs::write(&archive, r#"<tv><channel id="slot"/>
+      <programme channel="slot" start="20000101000000 +0000" stop="20000101010000 +0000"><title>Expired</title></programme>
+      <programme channel="slot" start="20990101000000 +0000" stop="20990101010000 +0000"><title>live in 1 hour</title></programme>
+      <programme channel="slot" start="20990101010000 +0000" stop="20990101020000 +0000"><title>Actual game</title><desc>Original description</desc></programme>
+      </tv>"#).unwrap();
+    let (publication, report) = publish_saved(path).unwrap();
+    assert_eq!(report.channels_with_programs, 1);
+    assert_eq!(report.programs, 1);
+    let programs = publication.programs_path(path);
+    let original = fs::read_to_string(&programs).unwrap();
+    assert!(original.contains("<title>Actual game</title><desc>Original description</desc>"));
+    assert!(!original.contains("Provider Announcement"));
+    let manifest = path.join("published/lineup.json");
+    let before = fs::read(&manifest).unwrap();
+
+    fs::write(&archive, r#"<tv><channel id="slot"/></tv>"#).unwrap();
+    assert!(refresh_published_guide(path, &publication).is_err());
+    assert_eq!(fs::read_to_string(&programs).unwrap(), original);
+
+    fs::write(
+        &archive,
+        r#"<tv><channel id="slot"/><channel id="other"/>
+        <programme channel="other"><title>Other programme</title></programme></tv>"#,
+    )
+    .unwrap();
+    assert_eq!(
+        refresh_published_guide(path, &publication).unwrap(),
+        Some(0)
+    );
+    assert!(fs::read(&programs).unwrap().is_empty());
+    assert_eq!(fs::read(manifest).unwrap(), before);
+    let header = guide_header(&publication.lineup.channels, None).unwrap();
+    assert!(
+        String::from_utf8(header)
+            .unwrap()
+            .contains(r#"<channel id="301"><display-name>Slot 01</display-name>"#)
+    );
 }

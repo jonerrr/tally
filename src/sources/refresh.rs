@@ -1,6 +1,7 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+use tokio::time::Instant;
 use url::Url;
 
 use super::{
@@ -8,7 +9,7 @@ use super::{
     xtream::{Account, Output},
 };
 use crate::lineup::published::LineupStore;
-use crate::{Result, optional_env};
+use crate::{Result, catalog, optional_env};
 
 struct ImportSettings {
     account: Account,
@@ -54,7 +55,8 @@ impl ImportSettings {
 }
 
 pub struct Schedule {
-    interval: Duration,
+    catalog_interval: Duration,
+    guide_interval: Duration,
     settings: ImportSettings,
     client: reqwest::Client,
 }
@@ -64,36 +66,68 @@ impl Schedule {
         let Some(settings) = ImportSettings::from_env()? else {
             return Ok(None);
         };
-        let interval = optional_env("REFRESH_INTERVAL_MINUTES")?
-            .map(|value| value.parse::<NonZeroU32>())
-            .transpose()
-            .map_err(|_| "REFRESH_INTERVAL_MINUTES must be a positive integer")?
-            .map_or(360, NonZeroU32::get);
+        let (catalog_interval, guide_interval) = intervals()?;
         Ok(Some(Self {
-            interval: Duration::from_secs(u64::from(interval) * 60),
+            catalog_interval,
+            guide_interval,
             settings,
             client: import::client()?,
         }))
     }
 
+    pub fn guide_interval(&self) -> Option<Duration> {
+        self.settings
+            .guide_url
+            .as_ref()
+            .map(|_| self.guide_interval)
+    }
+
     pub async fn run(self, store: LineupStore) {
+        let mut next_catalog = Instant::now();
+        let mut next_guide = self.settings.guide_url.as_ref().map(|_| next_catalog);
+        let mut guide_backoff = self.guide_interval;
         loop {
-            match self.refresh_catalog(&store).await {
-                Ok(()) => println!("Refreshed the Xtream catalog"),
-                Err(error) => eprintln!("Xtream catalog refresh failed: {error}"),
+            let now = Instant::now();
+            if next_catalog <= now {
+                match self.refresh_catalog(&store).await {
+                    Ok(()) => println!("Refreshed the Xtream catalog"),
+                    Err(error) => eprintln!("Xtream catalog refresh failed: {error}"),
+                }
+                next_catalog = Instant::now() + self.catalog_interval;
             }
-            if let Some(url) = &self.settings.guide_url {
+            if let Some(url) = &self.settings.guide_url
+                && next_guide.is_some_and(|due| due <= Instant::now())
+            {
+                let started = Instant::now();
                 match self.refresh_guide(&store, url.clone()).await {
-                    Ok(Some(programs)) => {
-                        println!(
-                            "Refreshed the XMLTV guide and published {programs} program listings"
-                        );
+                    Ok((bytes, programs)) => {
+                        let elapsed = started.elapsed().as_secs_f32();
+                        if let Some(programs) = programs {
+                            println!(
+                                "Refreshed the XMLTV guide ({bytes} bytes in {elapsed:.1}s) and published {programs} program listings"
+                            );
+                        } else {
+                            println!("Refreshed the XMLTV guide ({bytes} bytes in {elapsed:.1}s)");
+                        }
+                        guide_backoff = self.guide_interval;
+                        next_guide = Some(Instant::now() + self.guide_interval);
                     }
-                    Ok(None) => println!("Refreshed the XMLTV guide"),
-                    Err(error) => eprintln!("XMLTV guide refresh failed: {error}"),
+                    Err(error) => {
+                        eprintln!("XMLTV guide refresh failed: {error}");
+                        if let Err(error) = record_guide_failure(&store).await {
+                            eprintln!("Could not record the XMLTV guide refresh failure: {error}");
+                        }
+                        next_guide = Some(Instant::now() + guide_backoff);
+                        guide_backoff = guide_backoff
+                            .saturating_mul(2)
+                            .min(self.guide_interval.max(Duration::from_secs(3600)));
+                    }
                 }
             }
-            tokio::time::sleep(self.interval).await;
+            tokio::time::sleep_until(
+                next_guide.map_or(next_catalog, |guide| guide.min(next_catalog)),
+            )
+            .await;
         }
     }
 
@@ -107,8 +141,42 @@ impl Schedule {
         .await
     }
 
-    async fn refresh_guide(&self, store: &LineupStore, url: Url) -> Result<Option<usize>> {
-        import::import_guide(&self.client, store.data_dir().to_owned(), url).await?;
-        store.refresh_guide().await
+    async fn refresh_guide(&self, store: &LineupStore, url: Url) -> Result<(u64, Option<usize>)> {
+        let bytes = import::import_guide(
+            &self.client,
+            store.data_dir().to_owned(),
+            url,
+            self.guide_interval,
+        )
+        .await?;
+        Ok((bytes, store.refresh_guide().await?))
     }
+}
+
+fn intervals() -> Result<(Duration, Duration)> {
+    let read = |name: &'static str| -> Result<Option<Duration>> {
+        Ok(optional_env(name)?
+            .map(|value| value.parse::<NonZeroU32>())
+            .transpose()
+            .map_err(|_| format!("{name} must be a positive integer"))?
+            .map(|minutes| Duration::from_secs(u64::from(minutes.get()) * 60)))
+    };
+    let catalog = read("REFRESH_INTERVAL_MINUTES")?.unwrap_or(Duration::from_secs(6 * 3600));
+    Ok((
+        catalog,
+        read("GUIDE_REFRESH_INTERVAL_MINUTES")?.unwrap_or(catalog),
+    ))
+}
+
+async fn record_guide_failure(store: &LineupStore) -> Result<()> {
+    let path = store.data_dir().to_owned();
+    tokio::task::spawn_blocking(move || {
+        catalog::open(&path)?.execute(
+            "INSERT INTO state (id, guide_refresh_failed) VALUES (1, 1)
+             ON CONFLICT(id) DO UPDATE SET guide_refresh_failed = 1",
+            [],
+        )?;
+        Ok(())
+    })
+    .await?
 }
