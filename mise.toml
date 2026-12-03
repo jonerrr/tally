@@ -1,0 +1,20 @@
+[secrets.fnox]
+
+[tasks."build:frontend"]
+dir = "frontend"
+run = "pnpm run build"
+
+[tasks."dev:frontend"]
+dir = "frontend"
+run = "pnpm run dev"
+
+[tasks."preview:frontend"]
+depends = ["build:frontend"]
+dir = "frontend"
+run = "pnpm run preview"
+
+[tasks."dev:backend"]
+depends = ["build:frontend"]
+env = { BIND_ADDR = "127.0.0.1:5004", WEB_BIND_ADDR = "127.0.0.1:8080" }
+secrets = ["XTREAM_BASE_URL", "XTREAM_USERNAME", "XTREAM_PASSWORD"]
+run = "cargo run"

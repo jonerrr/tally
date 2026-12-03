@@ -1,0 +1,133 @@
+@layer reset, tokens, base, components;
+
+@layer reset {
+  *, *::before, *::after { box-sizing: border-box; }
+  body, h1, h2, h3, p { margin: 0; }
+  input, select, button { font: inherit; }
+  #app { display: contents; }
+}
+
+@layer tokens {
+  :root {
+    color-scheme: light dark;
+
+    --font-ui: system-ui, sans-serif;
+    --font-mono: ui-monospace, monospace;
+    --text-small: 0.875rem;
+    --text-body: 1rem;
+    --weight-semibold: 600;
+    --weight-bold: 700;
+
+    --color-page: light-dark(#f4f6f9, #10141c);
+    --color-surface: light-dark(#fff, #171d28);
+    --color-text: light-dark(#152236, #e9edf5);
+    --color-muted: light-dark(#526078, #a3b0c5);
+    --color-border: light-dark(#d7deea, #323d51);
+    --color-accent: light-dark(#174eb2, #9dbbff);
+    --color-selected: light-dark(#eaf1ff, #242f47);
+    --color-primary: light-dark(#174eb2, #b5cbff);
+    --color-on-primary: light-dark(#fff, #101d38);
+    --color-live: light-dark(#146c43, #75d9a3);
+    --color-live-bg: light-dark(#e6f6ed, #133122);
+    --color-danger: light-dark(#9b2639, #ffabb6);
+    --color-danger-bg: light-dark(#fdecee, #381820);
+    --color-notice: light-dark(#785300, #ffd382);
+    --color-notice-bg: light-dark(#fff7df, #392d19);
+
+    --space-2: 0.5rem;
+    --space-3: 0.75rem;
+    --space-4: 1rem;
+    --space-5: 1.5rem;
+    --space-6: 2rem;
+    --radius-control: 0.5rem;
+    --radius-panel: 0.875rem;
+    --border: 1px solid var(--color-border);
+    --editor-width: 98rem;
+    --page-gutter: clamp(0.65rem, 2vw, 1.5rem);
+  }
+}
+
+@layer components {
+  .muted { color: var(--color-muted); }
+  .error { color: var(--color-danger); }
+  .editor-frame {
+    width: min(100% - 2 * var(--page-gutter), var(--editor-width));
+    margin-inline: auto;
+  }
+  .editor-panel {
+    min-width: 0;
+    border: var(--border);
+    border-radius: var(--radius-panel);
+    background: var(--color-surface);
+  }
+  .panel-heading {
+    display: flex;
+    align-items: start;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-2) var(--space-4);
+    padding: var(--space-3);
+  }
+  .panel-heading h2 { font-size: 1.15rem; line-height: 1.3; }
+  .panel-heading p, .count { font-size: var(--text-small); }
+  .count { color: var(--color-muted); font-variant-numeric: tabular-nums; }
+  .panel-message { padding: var(--space-3) var(--space-5); }
+  .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+
+  .editor-frame label {
+    display: grid;
+    gap: var(--space-2);
+    min-width: 0;
+    font-size: var(--text-small);
+    font-weight: var(--weight-semibold);
+  }
+  .editor-frame :is(input:not([type=checkbox]), select) {
+    width: 100%;
+    min-width: 0;
+    min-height: 2.65rem;
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius-control);
+    border: var(--border);
+    background: var(--color-page);
+    color: var(--color-text);
+  }
+  .editor-frame input::placeholder { color: var(--color-muted); }
+  .editor-button {
+    min-height: 2.65rem;
+    padding: var(--space-2) var(--space-4);
+    border-radius: var(--radius-control);
+    border: var(--border);
+    background: var(--color-surface);
+    color: var(--color-text);
+    font-weight: var(--weight-semibold);
+    font-size: var(--text-small);
+    cursor: pointer;
+  }
+  .editor-button:hover:not(:disabled) { background: var(--color-selected); }
+  .editor-button.primary { background: var(--color-primary); color: var(--color-on-primary); }
+  .editor-button.primary:hover:not(:disabled) {
+    background: color-mix(in oklab, var(--color-primary) 88%, var(--color-on-primary));
+  }
+  .editor-button.danger { color: var(--color-danger); }
+  .editor-button.small { min-height: 2.25rem; padding-inline: var(--space-3); }
+  .editor-button:disabled { opacity: 0.52; cursor: default; }
+  .channel-icon {
+    object-fit: contain;
+    background: white;
+    border-radius: 0.25rem;
+    flex: none;
+  }
+}
+
+@layer base {
+  body {
+    background: var(--color-page);
+    color: var(--color-text);
+    font: var(--text-body) / 1.5 var(--font-ui);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 3px;
+  }
+}

@@ -1,0 +1,16 @@
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!frontend/
+!frontend/package.json
+!frontend/pnpm-lock.yaml
+!frontend/pnpm-workspace.yaml
+!frontend/tsconfig.json
+!frontend/vite.config.ts
+!frontend/src/
+!frontend/src/**
+/frontend/node_modules
+/frontend/.svelte-kit
+/frontend/build

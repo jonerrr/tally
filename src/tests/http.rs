@@ -1,0 +1,426 @@
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use axum::{Router, response::Response};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::lineup::published::LineupStore;
+use crate::server::{self, AppState};
+use crate::stream::Tuner;
+
+#[tokio::test]
+async fn tuner_and_editor_serve_separate_routes() {
+    let directory = tempfile::tempdir().unwrap();
+    crate::catalog::init(directory.path()).unwrap();
+    let store = LineupStore::open(directory.path().to_owned()).unwrap();
+    let frontend = directory.path().join("frontend");
+    std::fs::create_dir_all(frontend.join("_app")).unwrap();
+    std::fs::write(frontend.join("index.html"), "editor").unwrap();
+    std::fs::write(frontend.join("_app/entry.js"), "// entry").unwrap();
+    let state = AppState {
+        device_id: store.device_id().unwrap(),
+        store,
+        tuner: Tuner::new("ffmpeg".into(), 1).unwrap(),
+        base_url: "http://tuner.example:5004".into(),
+        images: crate::images::Images::new("http://tuner.example:5004".into(), vec![]).unwrap(),
+        tuner_count: 1,
+    };
+    let tuner = server::tuner_router(state.clone());
+    let web = server::editor_router(state, &frontend);
+
+    let tuner_root = request(&tuner, "GET", "/").await;
+    assert_eq!(
+        tuner_root.headers()[header::CONTENT_TYPE],
+        "application/xml; charset=utf-8"
+    );
+    assert!(
+        read_text(tuner_root)
+            .await
+            .contains("<URLBase>http://tuner.example:5004</URLBase>")
+    );
+    assert_eq!(read_text(request(&web, "GET", "/").await).await, "editor");
+    for path in ["/_app/entry.js", "/api/lineup"] {
+        assert_eq!(
+            request(&tuner, "GET", path).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        let response = request(&web, "GET", path).await;
+        let expected = if path == "/api/lineup" {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(response.status(), expected);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    assert_eq!(
+        request(&tuner, "POST", "/api/unpublished").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let empty = request_json(&web, "/api/editor").await;
+    assert_eq!(
+        empty,
+        json!({"catalog_ready": false, "unpublished": [], "has_publication": false, "draft": {"channels": []}})
+    );
+    for path in ["/discover.json", "/device.xml", "/healthz"] {
+        assert!(request(&tuner, "GET", path).await.status().is_success());
+    }
+    for path in [
+        "/discover.json",
+        "/device.xml",
+        "/healthz",
+        "/lineup.json",
+        "/guide.xml",
+        "/readyz",
+        "/images/channels/test",
+        "/stream/test",
+        "/auto/v1",
+    ] {
+        assert_eq!(
+            request(&web, "GET", path).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    for path in ["/lineup.json", "/guide.xml", "/readyz"] {
+        assert_eq!(
+            request(&tuner, "GET", path).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+}
+
+#[tokio::test]
+async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishing() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let db = crate::catalog::init(path).unwrap();
+    let revision = uuid::Uuid::new_v4().to_string();
+    db.execute(
+        "INSERT INTO state (id, catalog_imported, guide_revision) VALUES (1, 1, ?1)",
+        [&revision],
+    )
+    .unwrap();
+    db.execute_batch(
+        "INSERT INTO source_channels VALUES
+           ('one',1,'Exact News','News','exact news','news','', NULL, 'https://provider.test/private'),
+           ('two',2,'Regional News','News','regional news','news','', 'https://provider.test/logo.png', 'https://provider.test/private'),
+           ('three',3,'Sports','Sports','sports','sports','', NULL, 'https://provider.test/private');
+         INSERT INTO guide_channels VALUES
+           ('news','Exact News','exact news','news'), ('east','Regional News','regional news','east'),
+           ('west','Regional News','regional news','west');"
+    ).unwrap();
+    std::fs::create_dir(path.join("guides")).unwrap();
+    std::fs::write(
+        path.join("guides").join(format!("{revision}.xmltv")),
+        r#"<tv><channel id="news"><display-name>Exact News</display-name></channel>
+        <programme channel="news" start="20261130000000 +0000"><title>Evening News</title></programme></tv>"#,
+    ).unwrap();
+    let store = LineupStore::open(path.to_owned()).unwrap();
+    let state = AppState {
+        device_id: store.device_id().unwrap(),
+        store: store.clone(),
+        tuner: Tuner::new("ffmpeg".into(), 1).unwrap(),
+        base_url: "http://tuner.example:5004".into(),
+        images: crate::images::Images::new("http://tuner.example".into(), vec![]).unwrap(),
+        tuner_count: 1,
+    };
+    let app = server::editor_router(state.clone(), &path.join("frontend"));
+    let tuner = server::tuner_router(state);
+
+    let catalog = request_json(&app, "/api/catalog?category=News&limit=1&offset=1").await;
+    assert_eq!(catalog["total"], 2);
+    assert_eq!(catalog["channels"][0]["id"], "two");
+    assert_eq!(catalog["channels"][0]["guide_ambiguous"], true);
+    assert_eq!(catalog["channels"][0]["has_logo"], true);
+    assert!(!catalog.to_string().contains("private"));
+    let guide_options = request_json(&app, "/api/guide-entries?q=regional").await;
+    assert_eq!(guide_options.as_array().unwrap().len(), 2);
+
+    assert_eq!(
+        request(&app, "GET", "/api/images/channels/one")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&app, "GET", "/api/images/channels/missing")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let unpublished = "/api/unpublished";
+    let publish = "/api/publish";
+    let save = |number: &str| {
+        json!({
+            "channels": [
+                {"id":"one","number":"101"},
+                {"id":"two","number": number,"guide_id":"west","category":"News"}
+            ]
+        })
+    };
+    let first = mutation(&app, "PUT", unpublished, save("102")).await;
+    let first: Value = serde_json::from_str(&read_text(first).await).unwrap();
+    assert_eq!(first[0]["guide_id"], "news");
+    assert_eq!(first[0]["guide_override"], Value::Null);
+    assert_eq!(first[1]["guide_override"], "west");
+    assert_eq!(first[1]["has_logo"], true);
+
+    let invalid = mutation(
+        &app,
+        "PUT",
+        unpublished,
+        json!({ "channels": [{"id": "one", "number": "abc"}] }),
+    )
+    .await;
+    assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let bad_category = mutation(
+        &app,
+        "PUT",
+        unpublished,
+        json!({ "channels": [{"id": "one", "number": "101", "category": "Custom"}] }),
+    )
+    .await;
+    assert_eq!(bad_category.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let second = mutation(&app, "PUT", unpublished, save("114")).await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let accepted = mutation(&app, "POST", publish, review(&app, save("114")).await).await;
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let report: Value = serde_json::from_str(&read_text(accepted).await).unwrap();
+    assert_eq!(report["programs"], 1);
+    assert_eq!(report["channels_with_programs"], 1);
+    let editor_lineup = request_json(&app, "/api/lineup").await;
+    assert_eq!(editor_lineup["channels"][1]["category"], "News");
+    assert_eq!(editor_lineup["channels"][1]["has_logo"], true);
+    let advertised = request_json(&tuner, "/lineup.json").await;
+    assert_eq!(advertised[1]["GuideNumber"], "114");
+    let guide_response = request(&tuner, "GET", "/guide.xml").await;
+    let content_length: usize = guide_response.headers()[header::CONTENT_LENGTH]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let xml = read_text(guide_response).await;
+    assert_eq!(xml.len(), content_length);
+    assert!(xml.contains("Evening News"));
+    assert!(xml.contains(r#"<channel id="114">"#));
+    assert!(xml.trim_end().ends_with("</tv>"));
+    let discover = request_json(&tuner, "/discover.json").await;
+    assert_eq!(
+        discover["LineupURL"],
+        "http://tuner.example:5004/lineup.json"
+    );
+    assert_eq!(
+        request(&tuner, "GET", "/readyz").await.status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let editor = request_json(&app, "/api/editor").await;
+    assert_eq!(editor["catalog_ready"], true);
+    assert_eq!(editor["has_publication"], true);
+    let third = mutation(&app, "PUT", unpublished, save("120")).await;
+    assert_eq!(third.status(), StatusCode::OK);
+    assert_eq!(request_json(&tuner, "/lineup.json").await, advertised);
+    let republished = mutation(&app, "POST", publish, review(&app, save("120")).await).await;
+    assert_eq!(republished.status(), StatusCode::OK);
+    assert_eq!(
+        request(&tuner, "POST", "/lineup.post?scan=start&source=Cable")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let after = request_json(&tuner, "/lineup.json?show=found").await;
+    assert_eq!(advertised[0], after[0]);
+    assert_eq!(advertised[1]["URL"], after[1]["URL"]);
+    assert_eq!(after[1]["GuideNumber"], "120");
+    let response = request(&tuner, "HEAD", "/auto/v120").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp2t");
+    assert_eq!(
+        request(&tuner, "HEAD", "/auto/v114").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let xml = read_text(request(&tuner, "GET", "/guide.xml").await).await;
+    assert!(xml.contains(r#"<channel id="120">"#));
+    assert!(!xml.contains(r#"<channel id="114">"#));
+    assert_eq!(request_json(&tuner, "/discover.json").await, discover);
+    assert_eq!(store.device_id().unwrap(), discover["DeviceID"]);
+
+    let approved = review(&app, save("125")).await;
+    assert_eq!(
+        request_json(&app, "/api/editor").await["draft"],
+        save_with_nulls("120")
+    );
+    assert_eq!(
+        mutation(&app, "PUT", unpublished, save("130"))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        mutation(&app, "POST", publish, approved).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(request_json(&tuner, "/lineup.json").await, after);
+
+    let approved = review(&app, save("135")).await;
+    db.execute("UPDATE source_channels SET logo=NULL WHERE id='two'", [])
+        .unwrap();
+    assert_eq!(
+        mutation(&app, "POST", publish, approved).await.status(),
+        StatusCode::CONFLICT
+    );
+    db.execute(
+        "UPDATE source_channels SET logo='https://provider.test/logo.png' WHERE id='two'",
+        [],
+    )
+    .unwrap();
+
+    let approved = review(&app, save("135")).await;
+    let manifest = path.join("published/lineup.json");
+    let backup = path.join("published/lineup.backup");
+    std::fs::rename(&manifest, &backup).unwrap();
+    std::fs::create_dir(&manifest).unwrap();
+    assert_eq!(
+        mutation(&app, "POST", publish, approved.clone())
+            .await
+            .status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        read_text(request(&tuner, "GET", "/guide.xml").await).await,
+        xml
+    );
+    std::fs::remove_dir(&manifest).unwrap();
+    std::fs::rename(&backup, &manifest).unwrap();
+    let open_guide = request(&tuner, "GET", "/guide.xml").await;
+    assert_eq!(
+        mutation(&app, "POST", publish, approved).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(read_text(open_guide).await, xml);
+    assert_eq!(
+        std::fs::read_dir(path.join("published")).unwrap().count(),
+        2
+    );
+
+    let empty = review(&app, json!({"channels": []})).await;
+    assert_eq!(
+        mutation(&app, "POST", publish, empty).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(request_json(&tuner, "/lineup.json").await, json!([]));
+    let empty_guide = read_text(request(&tuner, "GET", "/guide.xml").await).await;
+    assert!(!empty_guide.contains("<channel"));
+    assert!(!empty_guide.contains("<programme"));
+    assert_eq!(
+        request(&tuner, "HEAD", "/stream/one").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let reopened = LineupStore::open(path.to_owned()).unwrap();
+    assert!(reopened.read().await.unwrap().channels.is_empty());
+    assert!(reopened.open_guide().await.unwrap().is_some());
+}
+
+fn save_with_nulls(number: &str) -> Value {
+    json!({"channels": [
+        {"id":"one", "number":"101", "name":null, "guide_id":null, "category":null},
+        {"id":"two", "number":number, "name":null, "guide_id":"west", "category":"News"}
+    ]})
+}
+
+async fn review(app: &Router, selection: Value) -> Value {
+    let editor = request_json(app, "/api/editor").await;
+    let previous = if editor["has_publication"] == true {
+        request_json(app, "/api/lineup").await
+    } else {
+        Value::Null
+    };
+    let preview = mutation(app, "POST", "/api/publish-preview", selection.clone()).await;
+    let preview: Vec<Value> = serde_json::from_str(&read_text(preview).await).unwrap();
+    let channels = preview.iter().map(|row| {
+        json!({
+            "id": row["id"], "number": row["number"], "name": row["name"],
+            "category": row["category"], "has_logo": row["has_logo"], "guide_id": row["guide_id"]
+        })
+    }).collect::<Vec<_>>();
+    json!({
+        "draft": editor["draft"], "selection": selection,
+        "previous": previous, "expected": {"channels": channels}
+    })
+}
+
+#[tokio::test]
+async fn maps_unexpected_database_errors_to_internal_server_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = LineupStore::open(directory.path().to_owned()).unwrap();
+    let state = AppState {
+        device_id: "TEST1234".into(),
+        store,
+        tuner: Tuner::new("ffmpeg".into(), 1).unwrap(),
+        base_url: "http://tuner.example:5004".into(),
+        images: crate::images::Images::new("http://tuner.example:5004".into(), vec![]).unwrap(),
+        tuner_count: 1,
+    };
+    let app = server::editor_router(state, &directory.path().join("frontend"));
+    let response = request(&app, "GET", "/api/categories").await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn opens_the_legacy_publication_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let published = directory.path().join("published");
+    std::fs::create_dir(&published).unwrap();
+    std::fs::write(published.join("lineup.json"), r#"{"channels":[]}"#).unwrap();
+    std::fs::write(published.join("programs.xml"), "").unwrap();
+    let store = LineupStore::open(directory.path().to_owned()).unwrap();
+    let (lineup, file) = store.open_guide().await.unwrap().unwrap();
+    assert!(lineup.channels.is_empty());
+    assert_eq!(file.metadata().await.unwrap().len(), 0);
+}
+
+async fn request(app: &Router, method: &str, uri: &str) -> Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, "different.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn request_json(app: &Router, uri: &str) -> Value {
+    serde_json::from_str(&read_text(request(app, "GET", uri).await).await).unwrap()
+}
+
+async fn mutation(app: &Router, method: &str, uri: &str, data: Value) -> Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(data.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn read_text(response: Response) -> String {
+    assert_eq!(response.status(), StatusCode::OK);
+    String::from_utf8(
+        to_bytes(response.into_body(), 256 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap()
+}

@@ -1,0 +1,3 @@
+minimumReleaseAgeExclude:
+  - svelte@5.60.0
+  - vite@8.4.1
