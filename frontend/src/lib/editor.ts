@@ -265,7 +265,11 @@ export function channelNumberKey(number: string) {
 const eventSlotPattern = /^\s*([^:]+?\d{1,3})\s*:\s*(.*)$/u;
 
 export function eventSlotName(row: UnpublishedChannel) {
-  return row.provider_name.match(eventSlotPattern)?.[1].trim() || `Event slot ${row.number}`;
+  return (
+    row.provider_name.match(eventSlotPattern)?.[1].trim()
+    || row.provider_name.trim()
+    || `Event slot ${row.number}`
+  );
 }
 
 const eventTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
@@ -294,8 +298,8 @@ export function catalogAnnouncement(row: UnpublishedChannel, data: EventSchedule
   if (!title) return null;
   const normalized = title.replace(/\s+/g, ' ').replace(/[.!:]+$/u, '').trimEnd();
   if (
-    /^(?:no (?:scheduled )?event|no event today|signing off)$/i.test(normalized)
-    || /^live in \d+\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?:[^a-z]|$)/i.test(normalized)
+    /^(?:no (?:scheduled )?(?:event|game|match)|no (?:event|game|match) today|signing off)$/i.test(normalized)
+    || /^live in \d+\s*(?:days?|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?:[^a-z]|$)/i.test(normalized)
   ) {
     return null;
   }

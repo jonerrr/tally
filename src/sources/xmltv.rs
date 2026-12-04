@@ -38,7 +38,16 @@ pub fn is_status_title(title: &str) -> bool {
     let title = title.trim_end_matches(['.', '!', ':']).trim_end();
     matches!(
         title,
-        "no event" | "no event today" | "no scheduled event" | "signing off"
+        "no event"
+            | "no event today"
+            | "no scheduled event"
+            | "no game"
+            | "no game today"
+            | "no scheduled game"
+            | "no match"
+            | "no match today"
+            | "no scheduled match"
+            | "signing off"
     ) || title.strip_prefix("live in ").is_some_and(|rest| {
         let after_digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
         if after_digits.len() == rest.len() {
@@ -46,8 +55,8 @@ pub fn is_status_title(title: &str) -> bool {
         }
         let after_space = after_digits.trim_start();
         [
-            "hours", "hour", "hrs", "hr", "h", "minutes", "minute", "mins", "min", "m", "seconds",
-            "second", "secs", "sec", "s",
+            "days", "day", "hours", "hour", "hrs", "hr", "h", "minutes", "minute", "mins", "min",
+            "m", "seconds", "second", "secs", "sec", "s",
         ]
         .iter()
         .any(|unit| {

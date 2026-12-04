@@ -182,8 +182,13 @@ fn lenient_title_parsing_and_bounded_programme_indexing() {
         <channel id='sports'><display-name>Sports</display-name></channel>
         <programme channel='sports' start='{}' stop='{}'><title>Live in 1h</title></programme>
         <programme channel='sports' start='{}' stop='{}'><title>Live in 30m</title></programme>
+        <programme channel='sports' start='{}' stop='{}'><title>No Game Today</title></programme>
+        <programme channel='sports' start='{}' stop='{}'><title>No Match Today</title></programme>
+        <programme channel='sports' start='{}' stop='{}'><title>Live in 1 day: PHI @ ATL</title></programme>
+        <programme channel='sports' start='{}' stop='{}'><title>Live in 2 days: BOS @ DET</title></programme>
         <programme channel='sports' start='{}' stop='{}'><title><b>Team&nbsp;A</b> &amp; Team B</title></programme>
         <programme channel='sports' start='{}' stop='{}'><title>Live in 4K</title></programme>
+        <programme channel='sports' start='{}' stop='{}'><title>Live in 3D</title></programme>
         <programme channel='sports' start='{}' stop='{}'><title>Later post-horizon</title></programme>
         <programme channel='sports' start='{}' stop='{}'><title>Earliest post-horizon</title></programme>
         </tv>",
@@ -191,10 +196,20 @@ fn lenient_title_parsing_and_bounded_programme_indexing() {
         fmt(120),
         fmt(180),
         fmt(240),
+        fmt(250),
+        fmt(260),
+        fmt(265),
+        fmt(275),
+        fmt(280),
+        fmt(290),
+        fmt(291),
+        fmt(299),
         fmt(300),
         fmt(360),
         fmt(400),
         fmt(460),
+        fmt(470),
+        fmt(530),
         fmt(200_000),
         fmt(203_600),
         fmt(150_000),
@@ -218,7 +233,12 @@ fn lenient_title_parsing_and_bounded_programme_indexing() {
         .unwrap();
     assert_eq!(
         titles,
-        vec!["Team A & Team B", "Live in 4K", "Earliest post-horizon"]
+        vec![
+            "Team A & Team B",
+            "Live in 4K",
+            "Live in 3D",
+            "Earliest post-horizon"
+        ]
     );
 }
 
