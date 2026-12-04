@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.3](https://github.com/jonerrr/tally/compare/v0.2.2...v0.2.3) (2026-12-04)
+
+
+### Bug Fixes
+
+* **deps:** update cargo dependencies ([#3](https://github.com/jonerrr/tally/issues/3)) ([0c2270a](https://github.com/jonerrr/tally/commit/0c2270a0423d4c38167b32bc328a918b8a5ac9ea))
+* **deps:** update rust crate jiff to v1 ([#6](https://github.com/jonerrr/tally/issues/6)) ([431c295](https://github.com/jonerrr/tally/commit/431c295038a87c944cd4650dffc9cb252c449ab1))
+* enhance event slot and title parsing for better matching ([f9f6655](https://github.com/jonerrr/tally/commit/f9f66553257651b602052331e5e4378a9ddbd164))
+
 ## [0.2.2](https://github.com/jonerrr/tally/compare/v0.2.1...v0.2.2) (2026-12-04)
 
 
