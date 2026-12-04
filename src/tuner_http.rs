@@ -169,7 +169,7 @@ async fn channel_logo(State(app): State<AppState>, RoutePath(id): RoutePath<Stri
         return StatusCode::NOT_FOUND.into_response();
     }
     match app.store.logo_source(id).await {
-        Ok(Some((url, provider))) => app.images.fetch(url, provider).await,
+        Ok(Some(url)) => app.images.fetch(url).await,
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => store_error(error),
     }

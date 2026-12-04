@@ -83,7 +83,6 @@ pub async fn import_m3u(
 ) -> crate::Result<()> {
     let (file, base) =
         download_file(client, &data_dir, url, "M3U playlist", PLAYLIST_LIMIT).await?;
-    let origin = base.origin().ascii_serialization();
     let channels = tokio::task::spawn_blocking(move || -> crate::Result<_> {
         let mut input = decoded_reader(file, PLAYLIST_LIMIT)?;
         let channels = m3u::parse(&mut input, &base)?;
@@ -94,7 +93,7 @@ pub async fn import_m3u(
     })
     .await??;
     let _guard = db_write.lock().await;
-    tokio::task::spawn_blocking(move || replace_channels(&data_dir, channels, &origin)).await?
+    tokio::task::spawn_blocking(move || replace_channels(&data_dir, channels)).await?
 }
 
 pub async fn import_guide(
@@ -260,14 +259,10 @@ fn ingest_catalog(data_dir: &Path, catalog: LiveCatalog) -> crate::Result<()> {
         return Err("The Xtream live catalog has no named channels with stream IDs".into());
     }
 
-    replace_channels(
-        data_dir,
-        entries,
-        &catalog.account.api_url(None).origin().ascii_serialization(),
-    )
+    replace_channels(data_dir, entries)
 }
 
-fn replace_channels(data_dir: &Path, entries: Vec<Channel>, origin: &str) -> crate::Result<()> {
+fn replace_channels(data_dir: &Path, entries: Vec<Channel>) -> crate::Result<()> {
     let mut connection = catalog::open(data_dir)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute("DELETE FROM source_channels", [])?;
@@ -293,9 +288,9 @@ fn replace_channels(data_dir: &Path, entries: Vec<Channel>, origin: &str) -> cra
     }
 
     transaction.execute(
-        "INSERT INTO state (id, catalog_imported, catalog_origin) VALUES (1, 1, ?1)
-         ON CONFLICT(id) DO UPDATE SET catalog_imported = 1, catalog_origin = excluded.catalog_origin",
-        [origin],
+        "INSERT INTO state (id, catalog_imported) VALUES (1, 1)
+         ON CONFLICT(id) DO UPDATE SET catalog_imported = 1",
+        [],
     )?;
     transaction.commit()?;
     Ok(())

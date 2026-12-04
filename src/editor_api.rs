@@ -288,7 +288,7 @@ async fn publish(State(app): State<AppState>, Json(request): Json<PublishRequest
 
 async fn channel_logo(State(app): State<AppState>, RoutePath(id): RoutePath<String>) -> Response {
     match app.store.logo_source(id).await {
-        Ok(Some((url, provider))) => app.images.fetch(url, provider).await,
+        Ok(Some(url)) => app.images.fetch(url).await,
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => api_error(error).into_response(),
     }

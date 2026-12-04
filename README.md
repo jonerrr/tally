@@ -48,7 +48,6 @@ The server imports at startup and then refreshes every six hours by default. The
 | `BIND_ADDR`                      | `127.0.0.1:5004`      | Tuner listen address.                                                                |
 | `TUNER_URL`                      | Local loopback origin | Origin advertised to Plex for tuner and playback requests.                           |
 | `IMAGE_URL`                      | Tuner origin          | Origin for channel logo URLs.                                                        |
-| `LOGO_ORIGINS`                   | Unset                 | Comma-separated trusted HTTP(S) origins for logos hosted outside the catalog origin. |
 | `WEB_BIND_ADDR`                  | Unset                 | Private address for the editor listener.                                             |
 | `ADMIN_DIR`                      | `frontend/build`      | Directory containing the built editor.                                               |
 | `TUNER_COUNT`                    | `2`                   | Advertised tuner count and concurrent playback limit.                                |
@@ -92,7 +91,7 @@ curl -fsS http://127.0.0.1:5004/guide.xml
 
 Set `IMAGE_URL` to the external HTTPS origin if Plex clients fetch channel logos through a reverse proxy. Allow `GET` and `HEAD` requests to `/images/channels/` on the tuner. Keep the editor listener private and put it behind authentication when exposing it through a reverse proxy.
 
-The logo proxy fetches images from the catalog’s origin and any origins configured in `LOGO_ORIGINS`. For M3U, the catalog origin is the origin that serves the playlist after redirects. Add the origins of any other trusted logo CDNs, including redirects from the image URLs themselves.
+The logo proxy fetches HTTP(S) logos from public IP addresses only, blocking loopback, private, link-local, and other non-public addresses (including across redirects).
 
 The built editor only loads images from its own origin. Proxied logos are served with a sandbox policy for direct browser visits.
 

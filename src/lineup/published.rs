@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
-use url::{Origin, Url};
+use url::Url;
 use uuid::Uuid;
 
 use super::publishing::{self, PublishReport};
@@ -196,26 +196,18 @@ impl LineupStore {
         .await?
     }
 
-    pub async fn logo_source(&self, channel_id: String) -> crate::Result<Option<(Url, Origin)>> {
+    pub async fn logo_source(&self, channel_id: String) -> crate::Result<Option<Url>> {
         let data_dir = self.data_dir.clone();
         tokio::task::spawn_blocking(move || {
             let connection = catalog::open_read_only(&data_dir)?;
-            let source: Option<(String, String)> = connection
+            let logo: Option<String> = connection
                 .query_row(
-                    "SELECT c.logo, s.catalog_origin FROM source_channels c JOIN state s ON s.id = 1
-                     WHERE c.id = ?1 AND c.logo IS NOT NULL AND s.catalog_origin IS NOT NULL",
+                    "SELECT logo FROM source_channels WHERE id = ?1 AND logo IS NOT NULL",
                     [channel_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| row.get(0),
                 )
                 .optional()?;
-            source
-                .map(|(logo, origin)| {
-                    Ok((
-                        parse_url(&logo, "logo")?,
-                        parse_url(&origin, "catalog origin")?.origin(),
-                    ))
-                })
-                .transpose()
+            logo.map(|logo| parse_url(&logo, "logo")).transpose()
         })
         .await?
     }

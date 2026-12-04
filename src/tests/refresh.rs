@@ -350,7 +350,7 @@ async fn m3u_refresh_imports_relative_streams_matches_xmltv_and_preserves_the_la
     );
     assert_eq!(
         store.logo_source(id.clone()).await.unwrap().unwrap(),
-        (base.join("catalog/logo.png").unwrap(), base.origin())
+        base.join("catalog/logo.png").unwrap()
     );
     assert!(refresher.refresh().await.unwrap().catalog_updated);
     assert_eq!(page(), first);

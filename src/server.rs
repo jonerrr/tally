@@ -66,16 +66,7 @@ pub async fn serve(data_dir: PathBuf) -> Result<()> {
     ));
     let base_url = parse_origin("TUNER_URL", &base_url)?;
     let image_url = optional_env("IMAGE_URL")?.unwrap_or_else(|| base_url.clone());
-    let logo_origins = optional_env("LOGO_ORIGINS")?
-        .map(|value| {
-            value
-                .split(',')
-                .map(|origin| parse_origin("LOGO_ORIGINS", origin.trim()))
-                .collect::<Result<Vec<_>>>()
-        })
-        .transpose()?
-        .unwrap_or_default();
-    let images = images::Images::new(parse_origin("IMAGE_URL", &image_url)?, logo_origins)?;
+    let images = images::Images::new(parse_origin("IMAGE_URL", &image_url)?)?;
     std::fs::create_dir_all(&data_dir)?;
     crate::catalog::init(&data_dir)?;
     let store = LineupStore::open(data_dir)?;

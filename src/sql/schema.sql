@@ -1,7 +1,6 @@
 CREATE TABLE IF NOT EXISTS state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     device_id TEXT,
-    catalog_origin TEXT,
     catalog_imported INTEGER NOT NULL DEFAULT 0,
     guide_revision TEXT,
     guide_updated_at INTEGER,

@@ -200,7 +200,7 @@ pub fn search_guide(data_dir: &Path, query: &str) -> crate::Result<Vec<GuideEntr
         .collect::<rusqlite::Result<_>>()?)
 }
 
-pub(crate) const SCHEMA_VERSION: i64 = 3;
+pub(crate) const SCHEMA_VERSION: i64 = 4;
 
 pub(crate) fn init(data_dir: &Path) -> crate::Result<Connection> {
     let path = data_dir.join("catalog.sqlite3");
