@@ -6,19 +6,21 @@ COPY frontend/vite.config.ts frontend/tsconfig.json ./
 COPY frontend/src/ ./src/
 RUN pnpm exec svelte-kit sync && pnpm build
 
-FROM docker.io/library/rust:1.100-bookworm AS backend
+FROM docker.io/mwader/static-ffmpeg:9.1 AS ffmpeg
+
+FROM quay.io/hummingbird/rust:1.100-builder AS backend
 WORKDIR /build/backend
 COPY Cargo.toml Cargo.lock ./
 COPY src/ ./src/
-RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked
+RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked \
+    && install -d -m 0700 /empty-data
 
-FROM docker.io/library/debian:bookworm-slim
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
-    && rm -rf /var/lib/apt/lists/* \
-    && install -d -o 1000 -g 1000 -m 0700 /data
+FROM quay.io/hummingbird/core-runtime:2.43
 WORKDIR /app
+COPY --from=ffmpeg /ffmpeg /usr/local/bin/ffmpeg
+COPY --from=ffmpeg /ffprobe /usr/local/bin/ffprobe
 COPY --from=backend /build/backend/target/release/tally /usr/local/bin/tally
+COPY --from=backend --chown=1000:1000 /empty-data /data
 COPY --from=frontend /build/frontend/build/ /app/admin/
 ENV BIND_ADDR=0.0.0.0:5004 \
     DATA_DIR=/data \
