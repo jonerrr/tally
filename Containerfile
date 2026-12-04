@@ -20,11 +20,11 @@ WORKDIR /app
 COPY --from=ffmpeg /ffmpeg /usr/local/bin/ffmpeg
 COPY --from=ffmpeg /ffprobe /usr/local/bin/ffprobe
 COPY --from=backend /build/backend/target/release/tally /usr/local/bin/tally
-COPY --from=backend --chown=1000:1000 /empty-data /data
+COPY --from=backend --chown=65532:65532 /empty-data /data
 COPY --from=frontend /build/frontend/build/ /app/admin/
 ENV BIND_ADDR=0.0.0.0:5004 \
     DATA_DIR=/data \
     ADMIN_DIR=/app/admin
-USER 1000:1000
+USER 65532:65532
 EXPOSE 5004 8080
 ENTRYPOINT ["/usr/local/bin/tally"]
