@@ -1,6 +1,7 @@
-use std::io::BufRead;
+use std::io::{BufRead, Cursor, Read};
 
 use jiff::{Timestamp, civil::DateTime, tz::Offset};
+use quick_xml::encoding::DecodingReader;
 use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 
@@ -73,7 +74,7 @@ pub fn read<R: BufRead>(
     mut insert_programme: impl FnMut(GuideProgramme) -> crate::Result<()>,
     cutoff: i64,
 ) -> crate::Result<bool> {
-    let mut reader = Reader::from_reader(input);
+    let mut reader = stream_reader(input)?;
     let mut event = Vec::new();
     let mut text = Vec::new();
     let mut depth = 0_usize;
@@ -96,22 +97,21 @@ pub fn read<R: BufRead>(
             }
             Event::Start(element) => {
                 match (depth, element.local_name().as_ref()) {
-                    (0, b"tv") if !saw_tv => saw_tv = true,
+                    (0, "tv") if !saw_tv => saw_tv = true,
                     (0, _) => return Err("Expected an XMLTV document with a single tv root".into()),
-                    (1, b"channel") => {
-                        current =
-                            attribute(version, &reader, &element, b"id")?.map(|id| GuideChannel {
-                                id,
-                                name: String::new(),
-                            })
+                    (1, "channel") => {
+                        current = attribute(version, &element, "id")?.map(|id| GuideChannel {
+                            id,
+                            name: String::new(),
+                        });
                     }
 
-                    (1, b"programme") => {
+                    (1, "programme") => {
                         has_programmes = true;
-                        let channel = attribute(version, &reader, &element, b"channel")?;
-                        let start = attribute(version, &reader, &element, b"start")?
+                        let channel = attribute(version, &element, "channel")?;
+                        let start = attribute(version, &element, "start")?
                             .and_then(|value| timestamp(&value));
-                        let stop = attribute(version, &reader, &element, b"stop")?
+                        let stop = attribute(version, &element, "stop")?
                             .and_then(|value| timestamp(&value));
                         text.clear();
                         if let (Some(guide_id), Some(start), Some(stop)) = (channel, start, stop)
@@ -135,7 +135,7 @@ pub fn read<R: BufRead>(
                         continue;
                     }
 
-                    (2, b"display-name")
+                    (2, "display-name")
                         if current.as_ref().is_some_and(|row| row.name.is_empty()) =>
                     {
                         text.clear();
@@ -150,10 +150,10 @@ pub fn read<R: BufRead>(
                 depth += 1;
             }
             Event::Empty(element) => match (depth, element.local_name().as_ref()) {
-                (0, b"tv") if !saw_tv => saw_tv = true,
+                (0, "tv") if !saw_tv => saw_tv = true,
                 (0, _) => return Err("Expected an XMLTV document with a single tv root".into()),
-                (1, b"channel") => {
-                    if let Some(id) = attribute(version, &reader, &element, b"id")? {
+                (1, "channel") => {
+                    if let Some(id) = attribute(version, &element, "id")? {
                         insert(GuideChannel {
                             id,
                             name: String::new(),
@@ -166,7 +166,7 @@ pub fn read<R: BufRead>(
             },
             Event::End(element) => {
                 if depth == 2
-                    && element.local_name().as_ref() == b"channel"
+                    && element.local_name().as_ref() == "channel"
                     && let Some(row) = current.take()
                 {
                     insert(row)?;
@@ -176,9 +176,7 @@ pub fn read<R: BufRead>(
                     .checked_sub(1)
                     .ok_or("Malformed XMLTV closing element")?;
             }
-            Event::Text(content)
-                if depth == 0 && !content.as_ref().iter().all(u8::is_ascii_whitespace) =>
-            {
+            Event::Text(content) if depth == 0 && !content.trim_ascii().is_empty() => {
                 return Err("Unexpected text outside the XMLTV tv element".into());
             }
             Event::Eof => break,
@@ -189,6 +187,29 @@ pub fn read<R: BufRead>(
         return Err("The XMLTV guide has no complete channel list".into());
     }
     Ok(has_programmes)
+}
+
+pub(crate) fn stream_reader(mut input: impl BufRead) -> crate::Result<Reader<impl BufRead>> {
+    // Read the declaration before decoding so the decoder uses the declared
+    // encoding even when its first buffer also contains bytes from the body.
+    let mut prefix = Vec::new();
+    (&mut input).take(6).read_to_end(&mut prefix)?;
+    let encoding = if prefix.starts_with(b"<?xml")
+        && matches!(prefix.get(5), Some(b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        input.read_until(b'>', &mut prefix)?;
+        match Reader::from_reader(prefix.as_slice()).read_event()? {
+            Event::Decl(declaration) => declaration.encoder(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mut decoded = DecodingReader::new(Cursor::new(prefix).chain(input));
+    if let Some(encoding) = encoding {
+        decoded.set_encoding(encoding);
+    }
+    Ok(Reader::from_reader(decoded))
 }
 
 fn programme_title<R: BufRead>(
@@ -205,7 +226,7 @@ fn programme_title<R: BufRead>(
             .map_err(|_| "Malformed XMLTV programme")?
         {
             Event::Start(element)
-                if depth == 0 && element.local_name().as_ref() == b"title" && title.is_none() =>
+                if depth == 0 && element.local_name().as_ref() == "title" && title.is_none() =>
             {
                 let value = programme_title_text(reader, version, buffer)?;
                 if !value.is_empty() {
@@ -228,14 +249,14 @@ pub(crate) fn push_lenient_ref(output: &mut String, reference: &BytesRef<'_>) ->
     {
         output.push(character);
     } else {
-        let entity = reference.decode().map_err(|_| "Invalid XMLTV entity")?;
-        if let Some(text) = quick_xml::escape::resolve_xml_entity(&entity) {
+        let entity = reference.as_ref();
+        if let Some(text) = quick_xml::escape::resolve_xml_entity(entity) {
             output.push_str(text);
         } else if entity == "nbsp" {
             output.push(' ');
         } else {
             output.push('&');
-            output.push_str(&entity);
+            output.push_str(entity);
             output.push(';');
         }
     }
@@ -255,16 +276,8 @@ fn programme_title_text<R: BufRead>(
             .read_event_into(buffer)
             .map_err(|_| "Malformed XMLTV programme")?
         {
-            Event::Text(value) => text.push_str(
-                &value
-                    .xml_content(version)
-                    .map_err(|_| "Invalid XMLTV text encoding")?,
-            ),
-            Event::CData(value) => text.push_str(
-                &value
-                    .xml_content(version)
-                    .map_err(|_| "Invalid XMLTV text encoding")?,
-            ),
+            Event::Text(value) => text.push_str(&value.xml_content(version)),
+            Event::CData(value) => text.push_str(&value.xml_content(version)),
             Event::GeneralRef(reference) => push_lenient_ref(&mut text, &reference)?,
             Event::Start(_) => depth += 1,
             Event::End(_) if depth == 0 => return Ok(text.trim().to_owned()),
@@ -287,16 +300,8 @@ fn element_text<R: BufRead>(
             .read_event_into(buffer)
             .map_err(|_| "Malformed XMLTV text element")?
         {
-            Event::Text(text) => name.push_str(
-                &text
-                    .xml_content(version)
-                    .map_err(|_| "Invalid XMLTV text encoding")?,
-            ),
-            Event::CData(text) => name.push_str(
-                &text
-                    .xml_content(version)
-                    .map_err(|_| "Invalid XMLTV text encoding")?,
-            ),
+            Event::Text(text) => name.push_str(&text.xml_content(version)),
+            Event::CData(text) => name.push_str(&text.xml_content(version)),
             Event::GeneralRef(reference) => {
                 if let Some(character) = reference
                     .resolve_char_ref()
@@ -304,8 +309,7 @@ fn element_text<R: BufRead>(
                 {
                     name.push(character);
                 } else {
-                    let entity = reference.decode().map_err(|_| "Invalid XMLTV entity")?;
-                    let text = quick_xml::escape::resolve_xml_entity(&entity)
+                    let text = quick_xml::escape::resolve_xml_entity(reference.as_ref())
                         .ok_or("Unknown XMLTV entity")?;
                     name.push_str(text);
                 }
@@ -317,11 +321,10 @@ fn element_text<R: BufRead>(
     }
 }
 
-pub fn attribute<R: BufRead>(
+pub fn attribute(
     version: XmlVersion,
-    reader: &Reader<R>,
     element: &BytesStart<'_>,
-    key: &[u8],
+    key: &str,
 ) -> crate::Result<Option<String>> {
     let value = element
         .try_get_attribute(key)
@@ -329,7 +332,7 @@ pub fn attribute<R: BufRead>(
     value
         .map(|value| {
             value
-                .decoded_and_normalized_value(version, reader.decoder())
+                .normalized_value(version)
                 .map(|value| value.into_owned())
                 .map_err(|_| "Invalid XMLTV attribute value".into())
         })

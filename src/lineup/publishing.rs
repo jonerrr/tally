@@ -315,7 +315,7 @@ fn copy_programs<'a, R: BufRead, W: Write>(
     targets_by_guide: &HashMap<&'a str, Vec<ProgramTarget<'a>>>,
     now: i64,
 ) -> crate::Result<ProgramStats<'a>> {
-    let mut reader = Reader::from_reader(input);
+    let mut reader = xmltv::stream_reader(input)?;
     let mut writer = Writer::new(output);
     let mut event_buffer = Vec::new();
     let mut program_buffer = Vec::new();
@@ -336,16 +336,16 @@ fn copy_programs<'a, R: BufRead, W: Write>(
                     .map_err(|_| "Invalid XMLTV version")?
             }
             Event::Start(start) if depth == 0 => {
-                if saw_tv || start.local_name().as_ref() != b"tv" {
+                if saw_tv || start.local_name().as_ref() != "tv" {
                     return Err("Expected an XMLTV archive with a single tv root".into());
                 }
                 saw_tv = true;
                 depth = 1;
             }
             Event::Start(ref channel) | Event::Empty(ref channel)
-                if depth == 1 && channel.local_name().as_ref() == b"channel" =>
+                if depth == 1 && channel.local_name().as_ref() == "channel" =>
             {
-                if let Some(id) = xmltv::attribute(version, &reader, channel, b"id")?
+                if let Some(id) = xmltv::attribute(version, channel, "id")?
                     && let Some((&key, _)) = targets_by_guide.get_key_value(id.as_str())
                 {
                     stats.declared.insert(key);
@@ -354,23 +354,22 @@ fn copy_programs<'a, R: BufRead, W: Write>(
                     depth += 1;
                 }
             }
-            Event::Start(start) if depth == 1 && start.local_name().as_ref() == b"programme" => {
+            Event::Start(start) if depth == 1 && start.local_name().as_ref() == "programme" => {
                 stats.has_programmes = true;
-                let decoder = reader.decoder();
                 let channel = start
                     .try_get_attribute("channel")
                     .map_err(|_| "Invalid XMLTV program channel")?;
                 if let Some(channel) = channel {
                     let guide_id = channel
-                        .decoded_and_normalized_value(version, decoder)
+                        .normalized_value(version)
                         .map_err(|_| "Invalid XMLTV program channel")?;
                     if let Some(targets) = targets_by_guide.get(guide_id.as_ref()) {
                         let has_event_slots = targets.iter().any(|target| target.event_slot);
                         let all_event_slots = targets.iter().all(|target| target.event_slot);
                         let event_has_time = if has_event_slots {
-                            let begin = xmltv::attribute(version, &reader, &start, b"start")?
+                            let begin = xmltv::attribute(version, &start, "start")?
                                 .and_then(|value| xmltv::timestamp(&value));
-                            let stop = xmltv::attribute(version, &reader, &start, b"stop")?
+                            let stop = xmltv::attribute(version, &start, "stop")?
                                 .and_then(|value| xmltv::timestamp(&value));
                             matches!((begin, stop), (Some(begin), Some(stop)) if stop > begin && stop > now)
                         } else {
@@ -384,23 +383,18 @@ fn copy_programs<'a, R: BufRead, W: Write>(
                         for attribute in start.attributes() {
                             let attribute =
                                 attribute.map_err(|_| "Invalid XMLTV program attribute")?;
-                            if attribute.key.as_ref() != b"channel" {
-                                let name = decoder
-                                    .decode(attribute.key.as_ref())
-                                    .map_err(|_| "Invalid XMLTV program attribute name")?;
+                            let name = attribute.key.as_ref();
+                            if name != "channel" {
                                 let value = attribute
-                                    .decoded_and_normalized_value(version, decoder)
+                                    .normalized_value(version)
                                     .map_err(|_| "Invalid XMLTV program attribute value")?;
-                                shared_start.push_attribute((name.as_ref(), value.as_ref()));
+                                shared_start.push_attribute((name, value.as_ref()));
                             }
                         }
                         program_buffer.clear();
                         let content = reader
                             .read_text_into(start.name(), &mut program_buffer)
                             .map_err(|_| "Malformed XMLTV program")?;
-                        let content = content
-                            .decode()
-                            .map_err(|_| "Invalid XMLTV program encoding")?;
                         let need_categories = targets.iter().any(|target| {
                             target.category.is_some() && (!target.event_slot || event_has_time)
                         });
@@ -496,11 +490,11 @@ fn inspect_programme_content(
             Ok(Event::Start(element)) => {
                 if depth == 0 {
                     match element.local_name().as_ref() {
-                        b"title" if want_title && result.title.is_none() => {
+                        "title" if want_title && result.title.is_none() => {
                             capture = Capture::Title;
                             text.clear();
                         }
-                        b"category" if want_categories => {
+                        "category" if want_categories => {
                             capture = Capture::Category;
                             text.clear();
                         }
@@ -510,14 +504,10 @@ fn inspect_programme_content(
                 depth += 1;
             }
             Ok(Event::Text(value)) if !matches!(capture, Capture::None) => {
-                if let Ok(decoded) = value.xml_content(version) {
-                    text.push_str(&decoded);
-                }
+                text.push_str(&value.xml_content(version));
             }
             Ok(Event::CData(value)) if !matches!(capture, Capture::None) => {
-                if let Ok(decoded) = value.xml_content(version) {
-                    text.push_str(&decoded);
-                }
+                text.push_str(&value.xml_content(version));
             }
             Ok(Event::GeneralRef(reference)) if !matches!(capture, Capture::None) => {
                 let _ = xmltv::push_lenient_ref(&mut text, &reference);
