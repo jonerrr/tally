@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/jonerrr/tally/compare/v0.2.1...v0.2.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* replace logo origin list with ip validation to prevent ssrf ([ddc6311](https://github.com/jonerrr/tally/commit/ddc631126c18f90933e204c56692e01999594469))
+
 ## [0.2.1](https://github.com/jonerrr/tally/compare/v0.2.0...v0.2.1) (2026-12-04)
 
 
