@@ -83,6 +83,25 @@ fn assert_localized_guide_search(path: &Path) {
 }
 
 #[test]
+fn imports_latin1_channel_ids_and_names_after_a_long_xml_declaration() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path();
+    catalog::init(path).unwrap();
+    let guides = path.join("guides");
+    fs::create_dir(&guides).unwrap();
+    let guide = b"<?xml version='1.0'                                           encoding='ISO-8859-1'?>\
+        <tv><channel id='\xc9MISSION.FR'><display-name>\xc9mission locale</display-name></channel></tv>";
+    ingest_guide(
+        path,
+        &guides,
+        gzip(&guides, guide),
+        Duration::from_secs(6 * 3600),
+    )
+    .unwrap();
+    assert_localized_guide_search(path);
+}
+
+#[test]
 fn indexes_real_event_titles_and_retains_them_after_an_empty_or_malformed_guide() {
     let data = tempfile::tempdir().unwrap();
     let path = data.path();

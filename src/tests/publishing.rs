@@ -8,7 +8,7 @@ fn publish_saved(data_dir: &Path) -> crate::Result<(Publication, PublishReport)>
 
 #[test]
 fn copies_only_selected_programs_and_keeps_metadata() {
-    let input = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><tv>\
+    let input = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><tv source=\"Caf\xe9\">\
         <programme start=\"20261130120000 +0000\" channel=\"one\"><title>Caf\xe9 &amp; News</title><category>News</category></programme>\
         <programme start=\"20261130120000 +0000\" channel=\"other\"><title>Unselected</title></programme></tv>";
     let selected = [(
