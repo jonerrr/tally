@@ -15,13 +15,14 @@ use url::Url;
 use uuid::Uuid;
 
 use super::{
-    xmltv,
+    Channel, m3u, xmltv,
     xtream::{self, Account, Output},
 };
 use crate::catalog::{self, normalized};
 
 const LOGIN_LIMIT: u64 = 1024 * 1024;
 const CATEGORY_LIMIT: u64 = 16 * 1024 * 1024;
+const PLAYLIST_LIMIT: u64 = 1024 * 1024 * 1024;
 const CATALOG_LIMIT: u64 = 64 * 1024 * 1024;
 pub(crate) const GUIDE_LIMIT: u64 = 1024 * 1024 * 1024;
 
@@ -34,7 +35,7 @@ pub fn client() -> crate::Result<reqwest::Client> {
         .build()?)
 }
 
-pub async fn import_catalog(
+pub async fn import_xtream(
     client: &reqwest::Client,
     data_dir: PathBuf,
     account: Account,
@@ -74,6 +75,28 @@ pub async fn import_catalog(
     tokio::task::spawn_blocking(move || ingest_catalog(&data_dir, channels)).await?
 }
 
+pub async fn import_m3u(
+    client: &reqwest::Client,
+    data_dir: PathBuf,
+    url: Url,
+    db_write: &tokio::sync::Mutex<()>,
+) -> crate::Result<()> {
+    let (file, base) =
+        download_file(client, &data_dir, url, "M3U playlist", PLAYLIST_LIMIT).await?;
+    let origin = base.origin().ascii_serialization();
+    let channels = tokio::task::spawn_blocking(move || -> crate::Result<_> {
+        let mut input = decoded_reader(file, PLAYLIST_LIMIT)?;
+        let channels = m3u::parse(&mut input, &base)?;
+        if input.into_inner().limit() == 0 {
+            return Err("The decoded M3U playlist exceeds the size limit".into());
+        }
+        Ok(channels)
+    })
+    .await??;
+    let _guard = db_write.lock().await;
+    tokio::task::spawn_blocking(move || replace_channels(&data_dir, channels, &origin)).await?
+}
+
 pub async fn import_guide(
     client: &reqwest::Client,
     data_dir: PathBuf,
@@ -83,7 +106,8 @@ pub async fn import_guide(
 ) -> crate::Result<u64> {
     let guide_dir = data_dir.join("guides");
     tokio::fs::create_dir_all(&guide_dir).await?;
-    let guide = download_file(client, &guide_dir, guide_url, "XMLTV guide", GUIDE_LIMIT).await?;
+    let (guide, _) =
+        download_file(client, &guide_dir, guide_url, "XMLTV guide", GUIDE_LIMIT).await?;
     let bytes = guide.as_file().metadata()?.len();
     let _guard = db_write.lock().await;
     tokio::task::spawn_blocking(move || ingest_guide(&data_dir, &guide_dir, guide, guide_interval))
@@ -151,7 +175,7 @@ async fn download_file(
     url: Url,
     label: &str,
     limit: u64,
-) -> crate::Result<NamedTempFile> {
+) -> crate::Result<(NamedTempFile, Url)> {
     let mut response = send_download(client, url, label, limit).await?;
     let file = NamedTempFile::new_in(directory)?;
     let mut output = tokio::io::BufWriter::new(tokio::fs::File::from_std(file.reopen()?));
@@ -168,7 +192,7 @@ async fn download_file(
         output.write_all(&chunk).await?;
     }
     output.flush().await?;
-    Ok(file)
+    Ok((file, response.url().clone()))
 }
 
 fn size_limit_error(label: &str, limit: u64) -> String {
@@ -223,7 +247,12 @@ struct LiveCatalog {
 
 fn ingest_catalog(data_dir: &Path, catalog: LiveCatalog) -> crate::Result<()> {
     let mut streams = decoded_reader(Cursor::new(catalog.streams), CATALOG_LIMIT)?;
-    let entries = xtream::parse_streams(&mut streams, &catalog.account, catalog.output)?;
+    let entries = xtream::parse_streams(
+        &mut streams,
+        &catalog.account,
+        catalog.output,
+        &catalog.categories,
+    )?;
     if streams.into_inner().limit() == 0 {
         return Err("The decoded Xtream live catalog exceeds the size limit".into());
     }
@@ -231,6 +260,14 @@ fn ingest_catalog(data_dir: &Path, catalog: LiveCatalog) -> crate::Result<()> {
         return Err("The Xtream live catalog has no named channels with stream IDs".into());
     }
 
+    replace_channels(
+        data_dir,
+        entries,
+        &catalog.account.api_url(None).origin().ascii_serialization(),
+    )
+}
+
+fn replace_channels(data_dir: &Path, entries: Vec<Channel>, origin: &str) -> crate::Result<()> {
     let mut connection = catalog::open(data_dir)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute("DELETE FROM source_channels", [])?;
@@ -241,19 +278,13 @@ fn ingest_catalog(data_dir: &Path, catalog: LiveCatalog) -> crate::Result<()> {
              ON CONFLICT(id) DO NOTHING",
         )?;
         for (index, entry) in entries.into_iter().enumerate() {
-            let group = entry
-                .category_id
-                .as_ref()
-                .and_then(|id| catalog.categories.get(id))
-                .map(String::as_str)
-                .unwrap_or_default();
             insert.execute(params![
-                entry.stream_id,
+                entry.id,
                 i64::try_from(index + 1)?,
                 entry.name,
-                group,
+                entry.group,
                 normalized(&entry.name),
-                normalized(group),
+                normalized(&entry.group),
                 entry.epg_id,
                 entry.logo,
                 entry.stream_url,
@@ -262,9 +293,9 @@ fn ingest_catalog(data_dir: &Path, catalog: LiveCatalog) -> crate::Result<()> {
     }
 
     transaction.execute(
-        "INSERT INTO state (id, catalog_imported) VALUES (1, 1)
-         ON CONFLICT(id) DO UPDATE SET catalog_imported = 1",
-        [],
+        "INSERT INTO state (id, catalog_imported, catalog_origin) VALUES (1, 1, ?1)
+         ON CONFLICT(id) DO UPDATE SET catalog_imported = 1, catalog_origin = excluded.catalog_origin",
+        [origin],
     )?;
     transaction.commit()?;
     Ok(())

@@ -87,7 +87,7 @@ pub(super) fn replace(
 ) -> crate::Result<Vec<UnpublishedChannel>> {
     validate(&selection)?;
     if !selection.channels.is_empty() && !crate::catalog::catalog_ready(connection)? {
-        return Err(UserError("The Xtream catalog is still unavailable".into()).into());
+        return Err(UserError("The channel catalog is still unavailable".into()).into());
     }
 
     connection.execute("DELETE FROM unpublished_channels", [])?;

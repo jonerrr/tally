@@ -163,7 +163,6 @@ impl Tuner {
 
     async fn open_prepared(&self, url: Url) -> Result<PreparedStream, OpenError> {
         let started = Instant::now();
-        let hls = url.path().ends_with(".m3u8");
         let mut input = tokio::select! {
             _ = self.shutdown.cancelled() => return Err(OpenError::ShuttingDown),
             result = timeout(STARTUP_TIMEOUT, self.connect(url)) => match result {
@@ -172,6 +171,7 @@ impl Tuner {
                 Err(_) => return Err(OpenError::ConnectTimedOut),
             },
         };
+        let hls = matches!(input, Input::Ffmpeg(..));
         let provider_status = match &input {
             Input::Http(response) => Some(response.status().as_u16()),
             _ => None,
@@ -215,7 +215,7 @@ impl Tuner {
     }
 
     async fn connect(&self, url: Url) -> io::Result<Input> {
-        if url.path().ends_with(".m3u8") {
+        if hls_path(&url) {
             return self.open_hls(&url);
         }
         let response = self
@@ -229,6 +229,27 @@ impl Tuner {
                 "HTTP {}",
                 response.status().as_u16()
             )));
+        }
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .unwrap_or("")
+            .trim();
+        if hls_path(response.url())
+            || [
+                "application/vnd.apple.mpegurl",
+                "application/x-mpegurl",
+                "audio/mpegurl",
+                "audio/x-mpegurl",
+            ]
+            .iter()
+            .any(|mime| content_type.eq_ignore_ascii_case(mime))
+        {
+            let url = response.url().clone();
+            drop(response);
+            return self.open_hls(&url);
         }
         Ok(Input::Http(response))
     }
@@ -378,6 +399,12 @@ impl Tuner {
             .ok_or_else(|| io::Error::other("Audio conversion produced no video data"))?;
         Ok((output, prefix, media))
     }
+}
+
+fn hls_path(url: &Url) -> bool {
+    url.path()
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("m3u8"))
 }
 
 fn ffprobe_path(ffmpeg: &str) -> PathBuf {

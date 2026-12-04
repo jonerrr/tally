@@ -1,8 +1,7 @@
 use std::num::NonZeroU32;
-use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -14,45 +13,55 @@ use super::{
 use crate::lineup::published::LineupStore;
 use crate::{Result, catalog, optional_env};
 
+enum CatalogSource {
+    M3u(Url),
+    Xtream {
+        account: Account,
+        output: Option<Output>,
+    },
+}
+
 struct ImportSettings {
-    account: Account,
-    output: Option<Output>,
+    source: CatalogSource,
     guide_url: Option<Url>,
 }
 
 impl ImportSettings {
     fn from_env() -> Result<Option<Self>> {
+        let playlist = optional_env("M3U_URL")?;
         let base = optional_env("XTREAM_BASE_URL")?;
         let username = optional_env("XTREAM_USERNAME")?;
         let password = optional_env("XTREAM_PASSWORD")?;
-        let account = match (base, username, password) {
-            (Some(base), Some(username), Some(password)) => {
-                Account::new(&base, username, password)?
+        let output = optional_env("XTREAM_OUTPUT")?;
+        let guide_url = optional_env("EPG_URL")?;
+        let source = match (playlist, base, username, password, output) {
+            (Some(url), None, None, None, None) => {
+                CatalogSource::M3u(import::parse_url(&url, "M3U playlist")?)
             }
-            (None, None, None) => return Ok(None),
+            (Some(_), ..) => {
+                return Err("M3U_URL and Xtream settings are mutually exclusive".into());
+            }
+            (None, Some(base), Some(username), Some(password), output) => CatalogSource::Xtream {
+                account: Account::new(&base, username, password)?,
+                output: output.as_deref().map(Output::parse).transpose()?,
+            },
+            (None, None, None, None, None) => {
+                if guide_url.is_some() {
+                    return Err("EPG_URL requires an M3U or Xtream source".into());
+                }
+                return Ok(None);
+            }
             _ => {
                 return Err(
                     "Set XTREAM_BASE_URL, XTREAM_USERNAME, and XTREAM_PASSWORD together".into(),
                 );
             }
         };
-        let output = optional_env("XTREAM_OUTPUT")?
-            .as_deref()
-            .map(Output::parse)
-            .transpose()?;
-        let guide_url = optional_env("XMLTV_URL")?;
-        let guide_url = match optional_env("XTREAM_SKIP_XMLTV")?.as_deref() {
-            None | Some("0" | "false") => Some(match guide_url {
-                Some(url) => import::parse_url(&url, "XMLTV guide")?,
-                None => account.guide_url(),
-            }),
-            Some("1" | "true") => None,
-            _ => return Err("XTREAM_SKIP_XMLTV must be true or false".into()),
-        };
         Ok(Some(Self {
-            account,
-            output,
-            guide_url,
+            source,
+            guide_url: guide_url
+                .map(|url| import::parse_url(&url, "XMLTV guide"))
+                .transpose()?,
         }))
     }
 }
@@ -69,8 +78,10 @@ pub enum RefreshError {
     Unavailable,
 }
 
+type RefreshReply = oneshot::Sender<std::result::Result<RefreshReport, RefreshError>>;
+
 #[derive(Clone)]
-pub struct Refresher(Arc<Runner>);
+pub struct Refresher(mpsc::Sender<RefreshReply>);
 
 struct Timers {
     next_catalog: Instant,
@@ -88,10 +99,7 @@ impl Timers {
 struct Runner {
     schedule: Schedule,
     store: LineupStore,
-    timers: Arc<Mutex<Timers>>,
-    db_write: Arc<Mutex<()>>,
-    reschedule: Notify,
-    shutdown: CancellationToken,
+    db_write: Mutex<()>,
 }
 
 pub struct Schedule {
@@ -126,8 +134,10 @@ impl Schedule {
             catalog_interval,
             guide_interval,
             settings: ImportSettings {
-                account: Account::new(base_url, "user".into(), "pass".into())?,
-                output: None,
+                source: CatalogSource::Xtream {
+                    account: Account::new(base_url, "user".into(), "pass".into())?,
+                    output: None,
+                },
                 guide_url: guide_url
                     .map(|url| import::parse_url(url, "XMLTV guide"))
                     .transpose()?,
@@ -143,33 +153,32 @@ impl Schedule {
             .map(|_| self.guide_interval)
     }
 
-    pub fn into_refresher(self, store: LineupStore, shutdown: CancellationToken) -> Refresher {
-        let now = Instant::now();
-        let next_guide = self.settings.guide_url.as_ref().map(|_| now);
-        let guide_backoff = self.guide_interval;
-        Refresher(Arc::new(Runner {
+    pub fn start(
+        self,
+        store: LineupStore,
+        shutdown: CancellationToken,
+    ) -> (Refresher, tokio::task::JoinHandle<()>) {
+        let (sender, requests) = mpsc::channel(1);
+        let runner = Runner {
             schedule: self,
             store,
-            timers: Arc::new(Mutex::new(Timers {
-                next_catalog: now,
-                next_guide,
-                guide_backoff,
-            })),
-            db_write: Arc::new(Mutex::new(())),
-            reschedule: Notify::new(),
-            shutdown,
-        }))
+            db_write: Mutex::new(()),
+        };
+        let task = tokio::spawn(runner.run(requests, shutdown));
+        (Refresher(sender), task)
     }
 
     async fn refresh_catalog(&self, store: &LineupStore, db_write: &Mutex<()>) -> Result<()> {
-        import::import_catalog(
-            &self.client,
-            store.data_dir().to_owned(),
-            self.settings.account.clone(),
-            self.settings.output,
-            db_write,
-        )
-        .await
+        let data_dir = store.data_dir().to_owned();
+        match &self.settings.source {
+            CatalogSource::M3u(url) => {
+                import::import_m3u(&self.client, data_dir, url.clone(), db_write).await
+            }
+            CatalogSource::Xtream { account, output } => {
+                import::import_xtream(&self.client, data_dir, account.clone(), *output, db_write)
+                    .await
+            }
+        }
     }
 
     async fn refresh_guide(
@@ -191,59 +200,51 @@ impl Schedule {
 }
 
 impl Refresher {
-    pub fn spawn(&self) -> tokio::task::JoinHandle<()> {
-        let runner = self.0.clone();
-        tokio::spawn(async move { runner.run_schedule().await })
-    }
-
     pub async fn refresh(&self) -> std::result::Result<RefreshReport, RefreshError> {
-        if self.0.shutdown.is_cancelled() {
-            return Err(RefreshError::Unavailable);
-        }
-        let Ok(mut guard) = self.0.timers.clone().try_lock_owned() else {
-            return Err(RefreshError::InProgress);
-        };
-        let runner = self.0.clone();
-        tokio::spawn(async move {
-            let report = tokio::select! {
-                biased;
-                _ = runner.shutdown.cancelled() => return Err(RefreshError::Unavailable),
-                report = runner.execute(&mut guard, true) => report,
-            };
-            runner.reschedule.notify_one();
-            Ok(report)
-        })
-        .await
-        .map_err(|_| RefreshError::Unavailable)?
+        let (reply, report) = oneshot::channel();
+        self.0.try_send(reply).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => RefreshError::InProgress,
+            mpsc::error::TrySendError::Closed(_) => RefreshError::Unavailable,
+        })?;
+        report.await.map_err(|_| RefreshError::Unavailable)?
     }
 }
 
 impl Runner {
-    async fn run_schedule(&self) {
-        while !self.shutdown.is_cancelled() {
-            let due = {
-                let mut timers = tokio::select! {
+    async fn run(self, mut requests: mpsc::Receiver<RefreshReply>, shutdown: CancellationToken) {
+        let now = Instant::now();
+        let mut timers = Timers {
+            next_catalog: now,
+            next_guide: self.schedule.settings.guide_url.as_ref().map(|_| now),
+            guide_backoff: self.schedule.guide_interval,
+        };
+        loop {
+            let reply = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
+                request = requests.recv() => match request {
+                    Some(reply) => Some(reply),
+                    None => return,
+                },
+                _ = tokio::time::sleep_until(timers.next_due()) => None,
+            };
+
+            let refresh = self.execute(&mut timers, reply.is_some());
+            tokio::pin!(refresh);
+            let report = loop {
+                tokio::select! {
                     biased;
-                    _ = self.shutdown.cancelled() => return,
-                    guard = self.timers.lock() => guard,
-                };
-                let due = timers.next_due();
-                if due <= Instant::now() {
-                    tokio::select! {
-                        biased;
-                        _ = self.shutdown.cancelled() => return,
-                        _ = self.execute(&mut timers, false) => {}
-                    }
-                    timers.next_due()
-                } else {
-                    due
+                    _ = shutdown.cancelled() => return,
+                    request = requests.recv() => match request {
+                        Some(reply) => { let _ = reply.send(Err(RefreshError::InProgress)); }
+                        None => return,
+                    },
+                    report = &mut refresh => break report,
                 }
             };
-            tokio::select! {
-                biased;
-                _ = self.shutdown.cancelled() => return,
-                _ = tokio::time::sleep_until(due) => {},
-                _ = self.reschedule.notified() => {},
+
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(report));
             }
         }
     }
@@ -292,11 +293,11 @@ impl Runner {
             match result {
                 Ok(()) => {
                     report.catalog_updated = true;
-                    println!("Refreshed the Xtream catalog");
+                    println!("Refreshed the channel catalog");
                     timers.next_catalog = Instant::now() + self.schedule.catalog_interval;
                 }
                 Err(error) => {
-                    eprintln!("Xtream catalog refresh failed: {error}");
+                    eprintln!("Channel catalog refresh failed: {error}");
                     if !manual || timers.next_catalog <= Instant::now() {
                         timers.next_catalog = Instant::now() + self.schedule.catalog_interval;
                     }

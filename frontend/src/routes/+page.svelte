@@ -147,7 +147,7 @@
     return perform('Refreshing source data…', async () => {
       const report = await api<RefreshReport>('/refresh', { method: 'POST' });
       await readEditor();
-      if (report.catalog_updated) catalogRevision += 1;
+      if (report.catalog_updated || report.guide_updated) catalogRevision += 1;
       if (report.guide_updated !== null) scheduleRefreshTick += 1;
       const catalog = report.catalog_updated ? 'Stream catalog refreshed.' : 'Stream catalog refresh failed.';
       const guide = report.guide_updated === null ? '' : report.guide_updated ? ' Guide refreshed.' : ' Guide refresh failed.';
@@ -353,7 +353,7 @@
     </div>
   {:else if !busy}
     <div class="editor-panel panel-message catalog-status">
-      <p>The Xtream catalog is unavailable. Check the server configuration or wait for the startup import.</p>
+      <p>The channel catalog is unavailable. Check the server configuration or wait for the startup import.</p>
       <button class="editor-button small" type="button" onclick={loadEditor}>Check again</button>
     </div>
   {/if}
