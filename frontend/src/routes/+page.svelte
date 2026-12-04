@@ -8,9 +8,11 @@
     api, channelNumberKey, computeDiff, eventSlotName,
     jsonRequest, nextNumber, publication, selection, sortedChannels,
     type CatalogChannel, type EditorState, type EventSchedules, type PublishedChannel, type PublishedLineup,
-    type PublishReport, type Selection, type UnpublishedChannel
+    type PublishReport, type RefreshReport, type Selection, type UnpublishedChannel
   } from '#lib/editor.ts';
 
+  let refreshAvailable = $state(false);
+  let catalogRevision = $state(0);
   let catalogReady = $state(false);
   let unpublished = $state<UnpublishedChannel[]>([]);
   let published = $state<PublishedLineup | null>(null);
@@ -125,14 +127,32 @@
     published = await api<PublishedLineup>('/lineup');
   }
 
+  async function readEditor() {
+    const state = await api<EditorState>('/editor');
+    refreshAvailable = state.refresh_available;
+    catalogReady = state.catalog_ready;
+    generatedEventNames.clear();
+    removedCache = {};
+    const nextSelected = state.unpublished.some((row) => row.id === selectedId) ? selectedId : undefined;
+    setUnpublished(state.unpublished, nextSelected, state.draft);
+    if (state.has_publication) await loadPublished();
+    else published = null;
+  }
+
   function loadEditor() {
-    return perform('Loading editor…', async () => {
-      const state = await api<EditorState>('/editor');
-      catalogReady = state.catalog_ready;
-      generatedEventNames.clear();
-      setUnpublished(state.unpublished, undefined, state.draft);
-      if (state.has_publication) await loadPublished();
-      else published = null;
+    return perform('Loading editor…', readEditor);
+  }
+
+  function refreshSources() {
+    return perform('Refreshing source data…', async () => {
+      const report = await api<RefreshReport>('/refresh', { method: 'POST' });
+      await readEditor();
+      if (report.catalog_updated) catalogRevision += 1;
+      if (report.guide_updated !== null) scheduleRefreshTick += 1;
+      const catalog = report.catalog_updated ? 'Stream catalog refreshed.' : 'Stream catalog refresh failed.';
+      const guide = report.guide_updated === null ? '' : report.guide_updated ? ' Guide refreshed.' : ' Guide refresh failed.';
+      if (!report.catalog_updated || report.guide_updated === false) error = catalog + guide;
+      else message = catalog + guide;
     });
   }
 
@@ -294,19 +314,26 @@
         {#if published}{published.channels.length} live on Plex{:else}Not published{/if}
       </span>
     </div>
-    {#if showEditor}
+    {#if refreshAvailable || showEditor}
       <div class="actions lineup-actions">
-        {#if dirty}<span class="muted">Unsaved</span>{/if}
-        {#if diff.hasChanges}
-          <button class="diff-pill" type="button" disabled={!!busy || !canReview} onclick={reviewPublish}>
-            {#if diff.added.length}<span class="add">+{diff.added.length}</span>{/if}
-            {#if diff.changed.length}<span class="chg">~{diff.changed.length}</span>{/if}
-            {#if diff.removed.length}<span class="rem">−{diff.removed.length}</span>{/if}
-          </button>
+        {#if refreshAvailable}
+          <button class="editor-button small" type="button" disabled={!!busy || dirty}
+            title={dirty ? 'Save your lineup changes before refreshing' : 'Refresh stream and guide data'}
+            onclick={refreshSources}>Refresh sources</button>
         {/if}
-        <button class="editor-button small" type="button" disabled={!!busy || !dirty} onclick={save}>Save</button>
-        <button class="editor-button primary small" type="button"
-          disabled={!!busy || !canReview} onclick={reviewPublish}>Publish</button>
+        {#if showEditor}
+          {#if dirty}<span class="muted">Unsaved</span>{/if}
+          {#if diff.hasChanges}
+            <button class="diff-pill" type="button" disabled={!!busy || !canReview} onclick={reviewPublish}>
+              {#if diff.added.length}<span class="add">+{diff.added.length}</span>{/if}
+              {#if diff.changed.length}<span class="chg">~{diff.changed.length}</span>{/if}
+              {#if diff.removed.length}<span class="rem">−{diff.removed.length}</span>{/if}
+            </button>
+          {/if}
+          <button class="editor-button small" type="button" disabled={!!busy || !dirty} onclick={save}>Save</button>
+          <button class="editor-button primary small" type="button"
+            disabled={!!busy || !canReview} onclick={reviewPublish}>Publish</button>
+        {/if}
       </div>
     {/if}
   </header>
@@ -319,7 +346,7 @@
 
   {#if showEditor}
     <div class="workspace">
-      <CatalogPanel {selected} onadd={addChannels} disabled={!!busy} />
+      <CatalogPanel {selected} refreshTick={catalogRevision} onadd={addChannels} disabled={!!busy} />
       <LineupPanel channels={unpublished} removed={diff.removed} {selectedId} published={publishedRows} {schedules} {schedulesLoading}
         disabled={!!busy} onselect={(id) => { selectedId = id; }} onedit={editChannels}
         onremove={removeChannels} onrestore={restoreChannels} />

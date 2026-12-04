@@ -26,6 +26,7 @@ pub struct AppState {
     pub images: Images,
     pub device_id: String,
     pub tuner_count: usize,
+    pub refresh: Option<sources::refresh::Refresher>,
     pub guide_interval: Option<Duration>,
 }
 
@@ -85,6 +86,9 @@ pub async fn serve(data_dir: PathBuf) -> Result<()> {
     let guide_interval = refresh
         .as_ref()
         .and_then(sources::refresh::Schedule::guide_interval);
+    let shutdown = CancellationToken::new();
+    let refresher =
+        refresh.map(|schedule| schedule.into_refresher(store.clone(), shutdown.clone()));
     let app = AppState {
         store: store.clone(),
         tuner: tuner.clone(),
@@ -92,6 +96,7 @@ pub async fn serve(data_dir: PathBuf) -> Result<()> {
         images,
         device_id,
         tuner_count,
+        refresh: refresher.clone(),
         guide_interval,
     };
     let web = if let Some(bind) = optional_env("WEB_BIND_ADDR")? {
@@ -111,8 +116,7 @@ pub async fn serve(data_dir: PathBuf) -> Result<()> {
         "Tuner listening on {}, advertising {base_url}",
         listener.local_addr()?
     );
-    let refresh_task = refresh.map(|schedule| tokio::spawn(schedule.run(store)));
-    let shutdown = CancellationToken::new();
+    let refresh_task = refresher.map(|refresher| refresher.spawn());
     let serve = |listener, router| {
         axum::serve(listener, router).with_graceful_shutdown(shutdown.clone().cancelled_owned())
     };
@@ -133,8 +137,8 @@ pub async fn serve(data_dir: PathBuf) -> Result<()> {
             servers.await
         }
     };
+    shutdown.cancel();
     if let Some(task) = refresh_task {
-        task.abort();
         let _ = task.await;
     }
     tuner.shutdown();

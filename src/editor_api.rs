@@ -15,12 +15,14 @@ use crate::lineup::published::PublishRequest;
 use crate::lineup::publishing;
 use crate::lineup::unpublished::{self, Selection};
 use crate::server::{AppState, no_published_lineup};
+use crate::sources::refresh::RefreshError;
 use crate::{PublishConflict, UserError};
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/editor", get(editor))
         .route("/lineup", get(published_lineup))
+        .route("/refresh", post(refresh))
         .route("/catalog", get(catalog))
         .route("/categories", get(categories))
         .route("/guide-entries", get(guide_entries))
@@ -71,6 +73,7 @@ where
 }
 
 async fn editor(State(app): State<AppState>) -> ApiResult {
+    let refresh_available = app.refresh.is_some();
     let has_publication = app.store.read().await.is_some();
     database(&app, move |path| {
         let mut connection = catalog::open_read_only(path)?;
@@ -80,6 +83,7 @@ async fn editor(State(app): State<AppState>) -> ApiResult {
         let draft = unpublished::current_selection(&transaction)?;
         transaction.commit()?;
         Ok(json!({
+            "refresh_available": refresh_available,
             "catalog_ready": catalog_ready,
             "unpublished": unpublished,
             "draft": draft,
@@ -87,6 +91,26 @@ async fn editor(State(app): State<AppState>) -> ApiResult {
         }))
     })
     .await
+}
+
+async fn refresh(State(app): State<AppState>) -> ApiResult {
+    let refresher = app.refresh.ok_or_else(|| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Xtream refresh is not configured.".into(),
+        )
+    })?;
+    let report = refresher.refresh().await.map_err(|error| match error {
+        RefreshError::InProgress => ApiError(
+            StatusCode::CONFLICT,
+            "A refresh is already in progress.".into(),
+        ),
+        RefreshError::Unavailable => ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The refresh worker is unavailable.".into(),
+        ),
+    })?;
+    Ok(Json(report).into_response())
 }
 
 #[derive(Deserialize)]

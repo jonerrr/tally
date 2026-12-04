@@ -1,11 +1,11 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { untrack } from 'svelte';
   import { toggleRange } from './selection';
   import { SvelteSet } from 'svelte/reactivity';
   import { api, debouncedRequest, hideBrokenIcon, logoUrl, type CatalogChannel, type CatalogPage, type Category } from './editor';
 
-  let { selected, onadd, disabled }:
-    { selected: Set<string>; onadd: (channels: CatalogChannel[]) => void; disabled: boolean } = $props();
+  let { selected, onadd, disabled, refreshTick = 0 }:
+    { selected: Set<string>; onadd: (channels: CatalogChannel[]) => void; disabled: boolean; refreshTick?: number } = $props();
 
   const limit = 25;
   let categories = $state<Category[]>([]);
@@ -22,17 +22,36 @@
   const checkedRows = $derived(availableRows.filter((channel) => checked.has(channel.id)));
 
   const fetcher = debouncedRequest<CatalogPage>(
-    (value) => { result = value; },
+    (value) => {
+      if (offset > 0 && offset >= value.total) {
+        offset = Math.max(0, Math.floor((value.total - 1) / limit) * limit);
+        search();
+        return;
+      }
+      result = value;
+    },
     (message) => { error = message; },
     () => { loading = false; }
   );
 
-  onMount(() => {
+  $effect(() => {
+    void refreshTick;
     const request = new AbortController();
-    void api<Category[]>('/categories', { signal: request.signal })
-      .then((value) => { if (!request.signal.aborted) categories = value; })
-      .catch((failure) => { if (!request.signal.aborted) categoryError = failure.message; });
-    search();
+    untrack(() => {
+      categoryError = '';
+      void api<Category[]>('/categories', { signal: request.signal })
+        .then((value) => {
+          if (request.signal.aborted) return;
+          categories = value;
+          if (category !== null && !value.some((item) => item.name === category)) {
+            category = null;
+            offset = 0;
+            search();
+          }
+        })
+        .catch((failure) => { if (!request.signal.aborted) categoryError = failure.message; });
+      search();
+    });
     return () => { request.abort(); fetcher.cancel(); };
   });
 

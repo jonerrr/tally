@@ -39,36 +39,38 @@ pub async fn import_catalog(
     data_dir: PathBuf,
     account: Account,
     requested_output: Option<Output>,
+    db_write: &tokio::sync::Mutex<()>,
 ) -> crate::Result<()> {
     let login = download_bytes(client, account.api_url(None), "Xtream login", LOGIN_LIMIT).await?;
     let login: xtream::Login = decode_json(&login, "Xtream login", LOGIN_LIMIT)?;
     let output = login.output(requested_output)?;
 
-    let categories = download_bytes(
-        client,
-        account.api_url(Some("get_live_categories")),
-        "Xtream live categories",
-        CATEGORY_LIMIT,
-    )
-    .await?;
+    let (categories, streams) = tokio::try_join!(
+        download_bytes(
+            client,
+            account.api_url(Some("get_live_categories")),
+            "Xtream live categories",
+            CATEGORY_LIMIT,
+        ),
+        download_bytes(
+            client,
+            account.api_url(Some("get_live_streams")),
+            "Xtream live streams",
+            CATALOG_LIMIT,
+        ),
+    )?;
     let categories = xtream::category_names(decode_json(
         &categories,
         "Xtream live categories",
         CATEGORY_LIMIT,
     )?);
-    let streams = download_bytes(
-        client,
-        account.api_url(Some("get_live_streams")),
-        "Xtream live streams",
-        CATALOG_LIMIT,
-    )
-    .await?;
     let channels = LiveCatalog {
         streams,
         categories,
         account,
         output,
     };
+    let _guard = db_write.lock().await;
     tokio::task::spawn_blocking(move || ingest_catalog(&data_dir, channels)).await?
 }
 
@@ -77,11 +79,13 @@ pub async fn import_guide(
     data_dir: PathBuf,
     guide_url: Url,
     guide_interval: Duration,
+    db_write: &tokio::sync::Mutex<()>,
 ) -> crate::Result<u64> {
     let guide_dir = data_dir.join("guides");
     tokio::fs::create_dir_all(&guide_dir).await?;
     let guide = download_file(client, &guide_dir, guide_url, "XMLTV guide", GUIDE_LIMIT).await?;
     let bytes = guide.as_file().metadata()?.len();
+    let _guard = db_write.lock().await;
     tokio::task::spawn_blocking(move || ingest_guide(&data_dir, &guide_dir, guide, guide_interval))
         .await??;
     Ok(bytes)

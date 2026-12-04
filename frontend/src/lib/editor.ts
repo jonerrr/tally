@@ -37,6 +37,7 @@ export type UnpublishedChannel = {
 
 export type EditorState = {
   catalog_ready: boolean;
+  refresh_available: boolean;
   unpublished: UnpublishedChannel[];
   draft: Selection;
   has_publication: boolean;
@@ -89,6 +90,11 @@ export type PublishReport = {
   channels: number;
   channels_with_programs: number;
   programs: number;
+};
+
+export type RefreshReport = {
+  catalog_updated: boolean;
+  guide_updated: boolean | null;
 };
 
 export const guideLabels: Record<GuideStatus, string> = {

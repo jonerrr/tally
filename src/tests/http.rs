@@ -24,6 +24,7 @@ async fn tuner_and_editor_serve_separate_routes() {
         base_url: "http://tuner.example:5004".into(),
         images: crate::images::Images::new("http://tuner.example:5004".into(), vec![]).unwrap(),
         tuner_count: 1,
+        refresh: None,
         guide_interval: None,
     };
     let tuner = server::tuner_router(state.clone());
@@ -58,10 +59,18 @@ async fn tuner_and_editor_serve_separate_routes() {
         request(&tuner, "POST", "/api/unpublished").await.status(),
         StatusCode::NOT_FOUND
     );
+    assert_eq!(
+        request(&web, "POST", "/api/refresh").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        request(&tuner, "POST", "/api/refresh").await.status(),
+        StatusCode::NOT_FOUND
+    );
     let empty = request_json(&web, "/api/editor").await;
     assert_eq!(
         empty,
-        json!({"catalog_ready": false, "unpublished": [], "has_publication": false, "draft": {"channels": []}})
+        json!({"refresh_available": false, "catalog_ready": false, "unpublished": [], "has_publication": false, "draft": {"channels": []}})
     );
     for path in ["/discover.json", "/device.xml", "/healthz"] {
         assert!(request(&tuner, "GET", path).await.status().is_success());
@@ -124,6 +133,7 @@ async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishin
         base_url: "http://tuner.example:5004".into(),
         images: crate::images::Images::new("http://tuner.example".into(), vec![]).unwrap(),
         tuner_count: 1,
+        refresh: None,
         guide_interval: None,
     };
     let app = server::editor_router(state.clone(), &path.join("frontend"));
@@ -365,6 +375,7 @@ async fn maps_unexpected_database_errors_to_internal_server_error() {
         base_url: "http://tuner.example:5004".into(),
         images: crate::images::Images::new("http://tuner.example:5004".into(), vec![]).unwrap(),
         tuner_count: 1,
+        refresh: None,
         guide_interval: None,
     };
     let app = server::editor_router(state, &directory.path().join("frontend"));
@@ -411,6 +422,7 @@ async fn event_schedules_reports_events_missing_entries_and_staleness() {
         base_url: "http://tuner.example:5004".into(),
         images: crate::images::Images::new("http://tuner.example:5004".into(), vec![]).unwrap(),
         tuner_count: 1,
+        refresh: None,
         guide_interval: Some(std::time::Duration::from_secs(600)),
     };
     let app = server::editor_router(state, &path.join("frontend"));
@@ -465,6 +477,129 @@ async fn event_schedules_reports_events_missing_entries_and_staleness() {
     )
     .await;
     assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn refresh_endpoint_reports_availability_runs_refresh_and_rejects_overlap() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::extract::{Query, State};
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    struct MockState {
+        started: Notify,
+        release: Notify,
+    }
+
+    async fn player_api(
+        State(state): State<Arc<MockState>>,
+        Query(params): Query<HashMap<String, String>>,
+    ) -> axum::response::Response {
+        match params.get("action").map(String::as_str) {
+            None => Json(json!({
+                "user_info": {"auth": 1, "allowed_output_formats": ["ts"]}
+            }))
+            .into_response(),
+            Some("get_live_categories") => {
+                Json(json!([{"category_id": "1", "category_name": "News"}])).into_response()
+            }
+            Some("get_live_streams") => {
+                state.started.notify_one();
+                state.release.notified().await;
+                Json(json!([
+                    {"stream_id": 11, "category_id": "1", "name": "Channel One", "epg_channel_id": "ch1"}
+                ]))
+                .into_response()
+            }
+            _ => StatusCode::BAD_REQUEST.into_response(),
+        }
+    }
+
+    async fn xmltv() -> &'static str {
+        r#"<tv><channel id="ch1"><display-name>Channel One</display-name></channel><programme channel="ch1" start="20261130000000 +0000"><title>Evening News</title></programme></tv>"#
+    }
+
+    use axum::response::IntoResponse;
+
+    let mock_state = Arc::new(MockState {
+        started: Notify::new(),
+        release: Notify::new(),
+    });
+    let mock_app = Router::new()
+        .route("/player_api.php", get(player_api))
+        .route("/xmltv.php", get(xmltv))
+        .with_state(mock_state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+    let base_url = format!("http://{addr}");
+    let guide_url = format!("{base_url}/xmltv.php");
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    crate::catalog::init(path).unwrap();
+    let store = LineupStore::open(path.to_owned()).unwrap();
+    let schedule = crate::sources::refresh::Schedule::for_test(
+        &base_url,
+        Some(&guide_url),
+        Duration::from_secs(3600),
+        Duration::from_secs(600),
+    )
+    .unwrap();
+    let shutdown = CancellationToken::new();
+    let refresher = schedule.into_refresher(store.clone(), shutdown.clone());
+    let state = AppState {
+        device_id: "TEST1234".into(),
+        store,
+        tuner: Tuner::new("ffmpeg".into(), 1).unwrap(),
+        base_url: "http://tuner.example:5004".into(),
+        images: crate::images::Images::new("http://tuner.example:5004".into(), vec![]).unwrap(),
+        tuner_count: 1,
+        refresh: Some(refresher),
+        guide_interval: Some(Duration::from_secs(600)),
+    };
+    let app = server::editor_router(state, &path.join("frontend"));
+
+    let before = request_json(&app, "/api/editor").await;
+    assert_eq!(before["refresh_available"], true);
+    assert_eq!(before["catalog_ready"], false);
+
+    let first_app = app.clone();
+    let first_request =
+        tokio::spawn(async move { request(&first_app, "POST", "/api/refresh").await });
+
+    mock_state.started.notified().await;
+    assert_eq!(
+        request(&app, "POST", "/api/refresh").await.status(),
+        StatusCode::CONFLICT
+    );
+
+    mock_state.release.notify_one();
+    let report: Value =
+        serde_json::from_str(&read_text(first_request.await.unwrap()).await).unwrap();
+    assert_eq!(
+        report,
+        json!({"catalog_updated": true, "guide_updated": true})
+    );
+
+    let after = request_json(&app, "/api/editor").await;
+    assert_eq!(after["catalog_ready"], true);
+
+    shutdown.cancel();
+    assert_eq!(
+        request(&app, "POST", "/api/refresh").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    server_task.abort();
 }
 
 async fn request(app: &Router, method: &str, uri: &str) -> Response {
