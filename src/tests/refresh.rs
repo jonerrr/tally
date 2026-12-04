@@ -14,7 +14,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{RefreshError, RefreshReport, Schedule};
+use super::{RefreshError, RefreshReport, Runner, Schedule, Timers};
 use crate::catalog;
 use crate::lineup::published::LineupStore;
 
@@ -118,17 +118,15 @@ async fn manual_refresh_updates_catalog_and_guide_and_rejects_overlap_without_qu
     )
     .unwrap();
     let shutdown = CancellationToken::new();
-    let refresher = schedule.into_refresher(store, shutdown.clone());
-
-    let first = refresher.clone();
-    let first_task = tokio::spawn(async move { first.refresh().await });
-
-    upstream.started.notified().await;
-    assert_eq!(refresher.refresh().await, Err(RefreshError::InProgress));
-    upstream.release.notify_one();
+    let (refresher, worker) = schedule.start(store, shutdown.clone());
+    let (first_report, ()) = tokio::join!(biased; refresher.refresh(), async {
+        upstream.started.notified().await;
+        assert_eq!(refresher.refresh().await, Err(RefreshError::InProgress));
+        upstream.release.notify_one();
+    });
 
     assert_eq!(
-        first_task.await.unwrap(),
+        first_report,
         Ok(RefreshReport {
             catalog_updated: true,
             guide_updated: Some(true),
@@ -149,6 +147,7 @@ async fn manual_refresh_updates_catalog_and_guide_and_rejects_overlap_without_qu
     assert_eq!(guide_count, 1);
 
     shutdown.cancel();
+    worker.await.unwrap();
     server_task.abort();
 }
 
@@ -169,13 +168,20 @@ async fn manual_refresh_handles_no_guide_partial_failure_backoff_and_shutdown() 
     )
     .unwrap();
     let no_guide_shutdown = CancellationToken::new();
-    let no_guide_refresher = no_guide_schedule.into_refresher(store.clone(), no_guide_shutdown);
+    let (no_guide_refresher, no_guide_worker) =
+        no_guide_schedule.start(store.clone(), no_guide_shutdown.clone());
     assert_eq!(
         no_guide_refresher.refresh().await,
         Ok(RefreshReport {
             catalog_updated: true,
             guide_updated: None,
         })
+    );
+    no_guide_shutdown.cancel();
+    no_guide_worker.await.unwrap();
+    assert_eq!(
+        no_guide_refresher.refresh().await,
+        Err(RefreshError::Unavailable)
     );
 
     let guide_url = format!("{base_url}/xmltv.php");
@@ -187,28 +193,28 @@ async fn manual_refresh_handles_no_guide_partial_failure_backoff_and_shutdown() 
         guide_interval,
     )
     .unwrap();
-    let shutdown = CancellationToken::new();
-    let refresher = schedule.into_refresher(store, shutdown.clone());
-
     let future_due = Instant::now() + Duration::from_secs(500);
-    {
-        let mut timers = refresher.0.timers.lock().await;
-        timers.next_guide = Some(future_due);
-    }
+    let mut timers = Timers {
+        next_catalog: Instant::now(),
+        next_guide: Some(future_due),
+        guide_backoff: guide_interval,
+    };
+    let runner = Runner {
+        schedule,
+        store,
+        db_write: tokio::sync::Mutex::new(()),
+    };
 
     assert_eq!(
-        refresher.refresh().await,
-        Ok(RefreshReport {
+        runner.execute(&mut timers, true).await,
+        RefreshReport {
             catalog_updated: true,
             guide_updated: Some(false),
-        })
+        }
     );
 
-    {
-        let timers = refresher.0.timers.lock().await;
-        assert_eq!(timers.guide_backoff, guide_interval);
-        assert_eq!(timers.next_guide, Some(future_due));
-    }
+    assert_eq!(timers.guide_backoff, guide_interval);
+    assert_eq!(timers.next_guide, Some(future_due));
 
     let connection = catalog::open_read_only(directory.path()).unwrap();
     let failed: bool = connection
@@ -220,8 +226,6 @@ async fn manual_refresh_handles_no_guide_partial_failure_backoff_and_shutdown() 
         .unwrap();
     assert!(failed);
 
-    shutdown.cancel();
-    assert_eq!(refresher.refresh().await, Err(RefreshError::Unavailable));
     server_task.abort();
 }
 
@@ -242,30 +246,27 @@ async fn scheduled_loop_and_manual_refresh_cooperate_and_stop_on_shutdown() {
     )
     .unwrap();
     let shutdown = CancellationToken::new();
-    let refresher = schedule.into_refresher(store, shutdown.clone());
-    let start = Instant::now();
-    let loop_task = refresher.spawn();
+    let (refresher, loop_task) = schedule.start(store, shutdown.clone());
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let done = {
-                let timers = refresher.0.timers.lock().await;
-                timers.next_catalog > start && timers.next_guide.is_some_and(|due| due > start)
-            };
-            if done {
-                break;
-            }
+    let report = tokio::time::timeout(Duration::from_secs(5), async {
+        let connection = catalog::open_read_only(directory.path()).unwrap();
+        while !catalog::catalog_ready(&connection).unwrap() {
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        loop {
+            match refresher.refresh().await {
+                Err(RefreshError::InProgress) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                result => break result,
+            }
         }
     })
     .await
     .unwrap();
 
-    assert_eq!(upstream.catalog_fetches.load(Ordering::SeqCst), 1);
-    assert_eq!(upstream.guide_fetches.load(Ordering::SeqCst), 1);
-
     assert_eq!(
-        refresher.refresh().await,
+        report,
         Ok(RefreshReport {
             catalog_updated: true,
             guide_updated: Some(true),
@@ -280,4 +281,87 @@ async fn scheduled_loop_and_manual_refresh_cooperate_and_stop_on_shutdown() {
         .unwrap()
         .unwrap();
     server_task.abort();
+}
+
+#[tokio::test]
+async fn m3u_refresh_imports_relative_streams_matches_xmltv_and_preserves_the_last_good_catalog() {
+    use super::{CatalogSource, ImportSettings};
+    use axum::response::Redirect;
+    use std::io::Write;
+
+    let upstream = MockUpstream::new(false, false);
+    let app = Router::new()
+        .route("/catalog/channels.m3u", get(|State(state): State<Arc<MockUpstream>>| async move {
+            let fetch = state.catalog_fetches.fetch_add(1, Ordering::SeqCst);
+            if fetch > 1 {
+                return b"#EXTM3U\n#EXTINF:-1,Truncated\n#EXTINF:-1,Other\n/other.ts".to_vec();
+            }
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            write!(gzip, "#EXTM3U\n#EXTINF:-1 tvg-id=\"sports1\" group-title=\"Sports\" tvg-logo=\"logo.png\",Match feed\nlive.m3u8?token=secret{fetch}\n#EXTINF:-1,Duplicate URL\nlive.m3u8?token=secret{fetch}").unwrap();
+            gzip.finish().unwrap()
+        }))
+        .route("/xmltv.php", get(xmltv))
+        .with_state(upstream);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let playlist = format!("http://{}/get.php", redirect_listener.local_addr().unwrap());
+    let target = base.join("catalog/channels.m3u").unwrap();
+    let redirect = Router::new().route(
+        "/get.php",
+        get(move || {
+            let target = target.clone();
+            async move { Redirect::temporary(target.as_str()) }
+        }),
+    );
+    let redirect_task =
+        tokio::spawn(async move { axum::serve(redirect_listener, redirect).await.unwrap() });
+    let schedule = Schedule {
+        settings: ImportSettings {
+            source: CatalogSource::M3u(url::Url::parse(&playlist).unwrap()),
+            guide_url: Some(base.join("xmltv.php").unwrap()),
+        },
+        catalog_interval: Duration::from_secs(3600),
+        guide_interval: Duration::from_secs(3600),
+        client: super::import::client().unwrap(),
+    };
+    let data = tempfile::tempdir().unwrap();
+    catalog::init(data.path()).unwrap();
+    let store = LineupStore::open(data.path().to_owned()).unwrap();
+    let shutdown = CancellationToken::new();
+    let (refresher, worker) = schedule.start(store.clone(), shutdown.clone());
+    let report = refresher.refresh().await.unwrap();
+    assert!(report.catalog_updated);
+    assert_eq!(report.guide_updated, Some(true));
+    let page =
+        || serde_json::to_value(catalog::search(data.path(), "", None, 0, 10).unwrap()).unwrap();
+    let first = page();
+    assert_eq!(first["total"], 1);
+    let channel = &first["channels"][0];
+    assert_eq!(channel["guide_name"], "Sports 1");
+    assert_eq!(channel["category"], "Sports");
+    assert_eq!(channel["name"], "Match feed");
+    assert!(!first.to_string().contains("secret"));
+    let id = channel["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        store.stream_url(id.clone()).await.unwrap().unwrap(),
+        base.join("catalog/live.m3u8?token=secret0").unwrap()
+    );
+    assert_eq!(
+        store.logo_source(id.clone()).await.unwrap().unwrap(),
+        (base.join("catalog/logo.png").unwrap(), base.origin())
+    );
+    assert!(refresher.refresh().await.unwrap().catalog_updated);
+    assert_eq!(page(), first);
+    assert_eq!(
+        store.stream_url(id).await.unwrap().unwrap(),
+        base.join("catalog/live.m3u8?token=secret1").unwrap()
+    );
+    assert!(!refresher.refresh().await.unwrap().catalog_updated);
+    assert_eq!(page(), first);
+    shutdown.cancel();
+    worker.await.unwrap();
+    redirect_task.abort();
+    task.abort();
 }

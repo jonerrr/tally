@@ -202,14 +202,18 @@ impl LineupStore {
             let connection = catalog::open_read_only(&data_dir)?;
             let source: Option<(String, String)> = connection
                 .query_row(
-                    "SELECT logo, stream_url FROM source_channels WHERE id = ?1 AND logo IS NOT NULL",
+                    "SELECT c.logo, s.catalog_origin FROM source_channels c JOIN state s ON s.id = 1
+                     WHERE c.id = ?1 AND c.logo IS NOT NULL AND s.catalog_origin IS NOT NULL",
                     [channel_id],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
             source
-                .map(|(logo, stream)| {
-                    Ok((parse_url(&logo, "logo")?, parse_url(&stream, "upstream stream")?.origin()))
+                .map(|(logo, origin)| {
+                    Ok((
+                        parse_url(&logo, "logo")?,
+                        parse_url(&origin, "catalog origin")?.origin(),
+                    ))
                 })
                 .transpose()
         })

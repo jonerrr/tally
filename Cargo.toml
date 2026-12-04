@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 axum = "0.8"
+blake3 = "1"
 flate2 = "1"
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 percent-encoding = "2"

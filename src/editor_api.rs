@@ -97,7 +97,7 @@ async fn refresh(State(app): State<AppState>) -> ApiResult {
     let refresher = app.refresh.ok_or_else(|| {
         ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Xtream refresh is not configured.".into(),
+            "Source refresh is not configured.".into(),
         )
     })?;
     let report = refresher.refresh().await.map_err(|error| match error {

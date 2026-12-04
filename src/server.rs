@@ -86,19 +86,6 @@ pub async fn serve(data_dir: PathBuf) -> Result<()> {
     let guide_interval = refresh
         .as_ref()
         .and_then(sources::refresh::Schedule::guide_interval);
-    let shutdown = CancellationToken::new();
-    let refresher =
-        refresh.map(|schedule| schedule.into_refresher(store.clone(), shutdown.clone()));
-    let app = AppState {
-        store: store.clone(),
-        tuner: tuner.clone(),
-        base_url: base_url.clone(),
-        images,
-        device_id,
-        tuner_count,
-        refresh: refresher.clone(),
-        guide_interval,
-    };
     let web = if let Some(bind) = optional_env("WEB_BIND_ADDR")? {
         let bind: SocketAddr = bind.parse()?;
         let dir =
@@ -108,7 +95,7 @@ pub async fn serve(data_dir: PathBuf) -> Result<()> {
         }
         let web_listener = TcpListener::bind(bind).await?;
         println!("Web backend listening on {}", web_listener.local_addr()?);
-        Some((web_listener, editor_router(app.clone(), &dir)))
+        Some((web_listener, dir))
     } else {
         None
     };
@@ -116,7 +103,25 @@ pub async fn serve(data_dir: PathBuf) -> Result<()> {
         "Tuner listening on {}, advertising {base_url}",
         listener.local_addr()?
     );
-    let refresh_task = refresher.map(|refresher| refresher.spawn());
+    let shutdown = CancellationToken::new();
+    let (refresh, refresh_task) = match refresh {
+        Some(schedule) => {
+            let (refresher, task) = schedule.start(store.clone(), shutdown.clone());
+            (Some(refresher), Some(task))
+        }
+        None => (None, None),
+    };
+    let app = AppState {
+        store,
+        tuner: tuner.clone(),
+        base_url,
+        images,
+        device_id,
+        tuner_count,
+        refresh,
+        guide_interval,
+    };
+    let web = web.map(|(listener, dir)| (listener, editor_router(app.clone(), &dir)));
     let serve = |listener, router| {
         axum::serve(listener, router).with_graceful_shutdown(shutdown.clone().cancelled_owned())
     };

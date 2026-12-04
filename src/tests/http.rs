@@ -555,7 +555,7 @@ async fn refresh_endpoint_reports_availability_runs_refresh_and_rejects_overlap(
     )
     .unwrap();
     let shutdown = CancellationToken::new();
-    let refresher = schedule.into_refresher(store.clone(), shutdown.clone());
+    let (refresher, worker) = schedule.start(store.clone(), shutdown.clone());
     let state = AppState {
         device_id: "TEST1234".into(),
         store,
@@ -572,9 +572,23 @@ async fn refresh_endpoint_reports_availability_runs_refresh_and_rejects_overlap(
     assert_eq!(before["refresh_available"], true);
     assert_eq!(before["catalog_ready"], false);
 
+    mock_state.started.notified().await;
+    assert_eq!(
+        request(&app, "POST", "/api/refresh").await.status(),
+        StatusCode::CONFLICT
+    );
+    mock_state.release.notify_one();
+
     let first_app = app.clone();
-    let first_request =
-        tokio::spawn(async move { request(&first_app, "POST", "/api/refresh").await });
+    let first_request = tokio::spawn(async move {
+        loop {
+            let response = request(&first_app, "POST", "/api/refresh").await;
+            if response.status() != StatusCode::CONFLICT {
+                break response;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
 
     mock_state.started.notified().await;
     assert_eq!(
@@ -594,6 +608,7 @@ async fn refresh_endpoint_reports_availability_runs_refresh_and_rejects_overlap(
     assert_eq!(after["catalog_ready"], true);
 
     shutdown.cancel();
+    worker.await.unwrap();
     assert_eq!(
         request(&app, "POST", "/api/refresh").await.status(),
         StatusCode::SERVICE_UNAVAILABLE

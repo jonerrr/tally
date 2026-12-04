@@ -16,5 +16,6 @@ run = "pnpm run preview"
 [tasks."dev:backend"]
 depends = ["build:frontend"]
 env = { BIND_ADDR = "127.0.0.1:5004", WEB_BIND_ADDR = "127.0.0.1:8080" }
+# secrets = ["M3U_URL", "EPG_URL"]
 secrets = ["XTREAM_BASE_URL", "XTREAM_USERNAME", "XTREAM_PASSWORD"]
 run = "cargo run"

@@ -72,10 +72,6 @@ impl Account {
         url
     }
 
-    pub fn guide_url(&self) -> Url {
-        self.credentialed_url("xmltv.php")
-    }
-
     fn credentialed_url(&self, endpoint: &str) -> Url {
         let mut url = self.base.clone();
         url.path_segments_mut()
@@ -193,20 +189,12 @@ struct Stream {
     epg_channel_id: Option<String>,
 }
 
-pub struct Entry {
-    pub stream_id: String,
-    pub name: String,
-    pub category_id: Option<String>,
-    pub epg_id: String,
-    pub logo: Option<String>,
-    pub stream_url: String,
-}
-
 pub fn parse_streams<R: Read>(
     input: R,
     account: &Account,
     output: Output,
-) -> crate::Result<Vec<Entry>> {
+    categories: &HashMap<String, String>,
+) -> crate::Result<Vec<super::Channel>> {
     let rows: Vec<Option<Stream>> = serde_json::from_reader(input).map_err(|error| {
         format!(
             "Invalid Xtream live stream response near line {}",
@@ -225,11 +213,15 @@ pub fn parse_streams<R: Read>(
                 .name
                 .map(|name| name.trim().to_owned())
                 .filter(|name| !name.is_empty())?;
-            Some(Entry {
+            Some(super::Channel {
                 stream_url: account.stream_url(&stream_id, output),
-                stream_id,
+                id: stream_id,
                 name,
-                category_id: row.category_id.and_then(Id::normalized),
+                group: row
+                    .category_id
+                    .and_then(Id::normalized)
+                    .and_then(|id| categories.get(&id).cloned())
+                    .unwrap_or_default(),
                 epg_id: row.epg_channel_id.unwrap_or_default().trim().to_owned(),
                 logo: row
                     .stream_icon

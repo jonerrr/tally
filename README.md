@@ -4,9 +4,11 @@ Tally imports live channels from an M3U playlist or the Xtream API and matches t
 
 ## Configuration
 
+Configure one catalog source per server. If your provider supports the Xtream API, prefer it over M3U: Tally fetches only live channels (skipping VOD and series playlists), downloads smaller JSON payloads, automatically picks an allowed output format (`ts` or `m3u8`), and tracks channels by stable provider stream IDs that survive host or credential changes. Use M3U for non-Xtream or pre-filtered playlists.
+
 ### M3U playlist
 
-Set `M3U_URL` to the provider’s HTTP(S) channel playlist. Set `EPG_URL` to its XMLTV guide for listings, or omit it for a channels-only import. Configure one catalog source per server.
+Set `M3U_URL` to the provider’s HTTP(S) channel playlist. Set `EPG_URL` to its XMLTV guide for listings, or omit it for a channels-only import.
 
 For an Xtream-compatible provider, request **`type=m3u_plus&output=ts`**.
 
