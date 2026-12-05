@@ -8,7 +8,7 @@ RUN pnpm exec svelte-kit sync && pnpm build
 
 FROM docker.io/mwader/static-ffmpeg:9.1@sha256:dd09509d8c2152bfa601c8c20e3dd166bde906d37951b9f7e8bbd922267f5ac9 AS ffmpeg
 
-FROM quay.io/hummingbird/rust:1.100-builder@sha256:a2d8beaa0372823708be71234af75b5b0f3187be5da5912520866d48a084d591 AS backend
+FROM quay.io/hummingbird/rust:1.100-builder@sha256:c08724a573663e86a016d0132abe8034e0eeac53fd0ce595f449f54017ca1646 AS backend
 WORKDIR /build/backend
 COPY Cargo.toml Cargo.lock ./
 COPY src/ ./src/
