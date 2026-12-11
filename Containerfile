@@ -15,7 +15,7 @@ COPY src/ ./src/
 RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked \
     && install -d -m 0700 /empty-data
 
-FROM quay.io/hummingbird/core-runtime:2.43@sha256:6e28c6b2a47f5198d1c53f0f0b20b6fd17cfa086e93644d76aeeb68fb06473e0
+FROM quay.io/hummingbird/core-runtime:2.43@sha256:b7819af70cb01a916d11ef82eacc435cfafeb567a074f2f6b2daa996672bcb68
 WORKDIR /app
 COPY --from=ffmpeg /ffmpeg /usr/local/bin/ffmpeg
 COPY --from=ffmpeg /ffprobe /usr/local/bin/ffprobe
