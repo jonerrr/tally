@@ -1,0 +1,10 @@
+**/.git/
+**/node_modules/
+/target/
+/data/
+**/pnpm-lock.yaml
+CHANGELOG.md
+frontend/build/
+frontend/.svelte-kit/
+frontend/test-results/
+frontend/playwright-report/

@@ -17,6 +17,11 @@
       "matchFileNames": ["frontend/**"],
       "groupName": "frontend dependencies",
       "groupSlug": "frontend-dependencies"
+    },
+    {
+      "matchManagers": ["mise"],
+      "groupName": "mise tools",
+      "groupSlug": "mise-tools"
     }
   ]
 }

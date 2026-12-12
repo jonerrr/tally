@@ -1,7 +1,7 @@
 <script lang="ts">
-  import '../theme.css';
+	import '../theme.css';
 
-  let { children } = $props();
+	let { children } = $props();
 </script>
 
 {@render children()}

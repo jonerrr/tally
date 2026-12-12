@@ -1,10 +1,34 @@
+[tools]
+"core:rust" = { version = "latest", components = "rustfmt,clippy" }
+"core:node" = "latest"
+"aqua:pnpm/pnpm" = "latest"
+"aqua:jdx/hk" = "latest"
+"aqua:rhysd/actionlint" = "latest"
+
+[settings]
+lockfile = true
+lockfile_platforms = ["linux-x64"]
+
+[env]
+HK_MISE = "1"
+_.path = ["frontend/node_modules/.bin"]
+
 [secrets.fnox]
 
+[tasks."frontend:install"]
+description = "Install frontend dependencies with pnpm"
+dir = "frontend"
+run = "pnpm install --frozen-lockfile"
+sources = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]
+outputs = ["node_modules/.pnpm/lock.yaml"]
+
 [tasks."build:frontend"]
+depends = ["frontend:install"]
 dir = "frontend"
 run = "pnpm run build"
 
 [tasks."dev:frontend"]
+depends = ["frontend:install"]
 dir = "frontend"
 run = "pnpm run dev"
 
@@ -19,3 +43,65 @@ env = { BIND_ADDR = "127.0.0.1:5004", WEB_BIND_ADDR = "127.0.0.1:8080" }
 # secrets = ["M3U_URL", "EPG_URL"]
 secrets = ["XTREAM_BASE_URL", "XTREAM_USERNAME", "XTREAM_PASSWORD"]
 run = "cargo run"
+
+[tasks.check]
+description = "Run hk checks on changed files"
+run = "hk check"
+
+[tasks."check:all"]
+description = "Run all hk checks including slow browser and build checks"
+run = "hk check --all --slow"
+
+[tasks.fix]
+description = "Apply hk fixes to changed files without staging"
+run = "hk fix"
+
+[tasks."pre-commit"]
+description = "Run hk pre-commit hook"
+run = "hk run pre-commit"
+
+[tasks."check:release-versions"]
+description = "Verify Cargo.toml, frontend/package.json, and .release-please-manifest.json versions match"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+backend_version=$(cargo metadata --no-deps --locked --format-version 1 | node -e 'const fs = require("node:fs"); const d = JSON.parse(fs.readFileSync(0, "utf8")); console.log(d.packages.find((p) => p.name === "tally").version);')
+frontend_version=$(node -e 'const fs = require("node:fs"); console.log(JSON.parse(fs.readFileSync("frontend/package.json", "utf8")).version);')
+release_version=$(node -e 'const fs = require("node:fs"); console.log(JSON.parse(fs.readFileSync(".release-please-manifest.json", "utf8"))["."]);')
+if [[ "$backend_version" != "$release_version" || "$frontend_version" != "$release_version" ]]; then
+  echo "Release versions differ (backend $backend_version, frontend $frontend_version, manifest $release_version)." >&2
+  exit 1
+fi
+'''
+
+[tasks."test:backend"]
+description = "Run backend Rust tests"
+run = "cargo test --locked"
+
+[tasks."test:frontend:unit"]
+description = "Run frontend Vitest unit tests"
+depends = ["frontend:install"]
+dir = "frontend"
+run = "pnpm test:unit"
+
+[tasks."test:frontend:component"]
+description = "Run frontend Vitest browser component tests"
+depends = ["frontend:install"]
+dir = "frontend"
+run = "pnpm test:component"
+
+[tasks."test:frontend:e2e"]
+description = "Run frontend Playwright E2E tests"
+depends = ["frontend:install"]
+dir = "frontend"
+run = "pnpm test:e2e"
+
+[tasks."test:frontend"]
+description = "Run frontend unit and component tests"
+depends = ["frontend:install"]
+dir = "frontend"
+run = "pnpm test"
+
+[tasks.test]
+description = "Run backend and frontend unit/component tests"
+run = { tasks = ["test:backend", "test:frontend"] }

@@ -38,20 +38,20 @@ Tally uses the same Xtream credentials to download the guide from `xmltv.php` un
 
 The server imports at startup and then refreshes every six hours by default. The channel catalog can update when the XMLTV provider is unavailable. The server keeps the last good guide during a failed guide import or refresh. With neither catalog source configured, it serves the data already on disk. Keep the data directory private because it contains upstream stream URLs with embedded credentials.
 
-| Optional variable                | Default               | Purpose                                                                              |
-| -------------------------------- | --------------------- | ------------------------------------------------------------------------------------ |
-| `XTREAM_OUTPUT`                  | Automatic             | Set to `ts` or `m3u8`. Automatic mode prefers MPEG-TS.                               |
-| `EPG_URL`                        | Unset                 | Override the Xtream guide or supply a guide for an M3U playlist.                     |
-| `REFRESH_INTERVAL_MINUTES`       | `360`                 | Minutes between import attempts.                                                     |
-| `GUIDE_REFRESH_INTERVAL_MINUTES` | Catalog interval      | Set a separate XMLTV refresh interval in minutes.                                    |
-| `DATA_DIR`                       | `data`                | SQLite catalog, guide files, and published lineup.                                   |
-| `BIND_ADDR`                      | `127.0.0.1:5004`      | Tuner listen address.                                                                |
-| `TUNER_URL`                      | Local loopback origin | Origin advertised to Plex for tuner and playback requests.                           |
-| `IMAGE_URL`                      | Tuner origin          | Origin for channel logo URLs.                                                        |
-| `WEB_BIND_ADDR`                  | Unset                 | Private address for the editor listener.                                             |
-| `ADMIN_DIR`                      | `frontend/build`      | Directory containing the built editor.                                               |
-| `TUNER_COUNT`                    | `1`                   | Advertised tuner count and concurrent playback limit.                                |
-| `FFMPEG`                         | `ffmpeg`              | FFmpeg executable. Install `ffprobe` alongside it.                                   |
+| Optional variable                | Default               | Purpose                                                          |
+| -------------------------------- | --------------------- | ---------------------------------------------------------------- |
+| `XTREAM_OUTPUT`                  | Automatic             | Set to `ts` or `m3u8`. Automatic mode prefers MPEG-TS.           |
+| `EPG_URL`                        | Unset                 | Override the Xtream guide or supply a guide for an M3U playlist. |
+| `REFRESH_INTERVAL_MINUTES`       | `360`                 | Minutes between import attempts.                                 |
+| `GUIDE_REFRESH_INTERVAL_MINUTES` | Catalog interval      | Set a separate XMLTV refresh interval in minutes.                |
+| `DATA_DIR`                       | `data`                | SQLite catalog, guide files, and published lineup.               |
+| `BIND_ADDR`                      | `127.0.0.1:5004`      | Tuner listen address.                                            |
+| `TUNER_URL`                      | Local loopback origin | Origin advertised to Plex for tuner and playback requests.       |
+| `IMAGE_URL`                      | Tuner origin          | Origin for channel logo URLs.                                    |
+| `WEB_BIND_ADDR`                  | Unset                 | Private address for the editor listener.                         |
+| `ADMIN_DIR`                      | `frontend/build`      | Directory containing the built editor.                           |
+| `TUNER_COUNT`                    | `1`                   | Advertised tuner count and concurrent playback limit.            |
+| `FFMPEG`                         | `ffmpeg`              | FFmpeg executable. Install `ffprobe` alongside it.               |
 
 ## Run locally
 

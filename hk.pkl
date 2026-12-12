@@ -1,0 +1,166 @@
+amends "hk:/Config.pkl"
+import "hk:/Builtins.pkl"
+
+exclude = List("CHANGELOG.md", "frontend/pnpm-lock.yaml", "data/**")
+
+local rustFiles = List("**/*.rs", "Cargo.toml", "Cargo.lock")
+local frontendFiles =
+  List("**/*.{js,mjs,ts,svelte,css,json}", "pnpm-lock.yaml", "pnpm-workspace.yaml")
+local releaseVersionFiles =
+  List("Cargo.toml", "frontend/package.json", ".release-please-manifest.json")
+
+steps {
+  ["trailing-whitespace"] = Builtins.trailing_whitespace
+  ["newlines"] = Builtins.newlines
+  ["merge-conflict"] = Builtins.check_merge_conflict
+  ["mise-format"] = Builtins.mise
+  ["mise-lock"] {
+    glob = List("mise.toml", "mise.lock")
+    exclusive = true
+    fix = new CommandSpec {
+      command = "mise lock && git diff --exit-code -- mise.lock"
+      effect = "write"
+    }
+  }
+  ["actionlint"] = Builtins.actionlint
+  ["release-versions"] {
+    glob = releaseVersionFiles
+    check = new CommandSpec {
+      command = "mise run check:release-versions"
+      effect = "read"
+    }
+  }
+  ["rustfmt"] = (Builtins.rustfmt) {
+    check = new CommandSpec {
+      command = new Command {
+        argv = List("rustfmt", "--check", "--edition", "2024", "--config", "skip_children=true", "{{files}}")
+      }
+      effect = "read"
+    }
+    check_list_files = new CommandSpec {
+      command = new Command {
+        argv =
+          List(
+            "rustfmt",
+            "--check",
+            "--edition",
+            "2024",
+            "--config",
+            "skip_children=true",
+            "--files-with-diff",
+            "{{files}}",
+          )
+      }
+      effect = "read"
+    }
+    fix = new CommandSpec {
+      command = new Command {
+        argv = List("rustfmt", "--edition", "2024", "--config", "skip_children=true", "{{files}}")
+      }
+      effect = "write"
+    }
+  }
+  ["cargo-lock"] {
+    glob = rustFiles
+    check = new CommandSpec {
+      command = "cargo metadata --locked --format-version 1 > /dev/null"
+      effect = "read"
+    }
+  }
+  ["cargo-clippy"] = (Builtins.cargo_clippy) {
+    glob = rustFiles
+    check = new CommandSpec {
+      command = "cargo clippy --locked --all-targets -- -D warnings"
+      effect = "write"
+    }
+    fix = check
+  }
+  ["cargo-test"] = (Builtins.cargo_test) {
+    glob = rustFiles
+    depends = "cargo-clippy"
+    check = new CommandSpec {
+      command = new Command {
+        argv = List("cargo", "test", "--locked", "--quiet")
+      }
+      effect = "write"
+    }
+  }
+  ["frontend-dependencies"] {
+    glob =
+      Builtins.prettier.glob +
+        List("frontend/package.json", "frontend/pnpm-lock.yaml", "frontend/pnpm-workspace.yaml")
+    check = new CommandSpec {
+      command = "mise run frontend:install"
+      effect = "write"
+    }
+  }
+  ["prettier"] = (Builtins.prettier) {
+    exclude = List("**/pnpm-lock.yaml", "CHANGELOG.md")
+    depends = "frontend-dependencies"
+  }
+  ["eslint"] = (Builtins.eslint) {
+    dir = "frontend"
+    glob = List("**/*.{js,mjs,ts,svelte}")
+    depends = "frontend-dependencies"
+    check = new CommandSpec {
+      command = new Command {
+        argv = List("eslint", "--no-warn-ignored", "--max-warnings=0", "{{files}}")
+      }
+      effect = "read"
+    }
+    fix = new CommandSpec {
+      command = new Command {
+        argv = List("eslint", "--fix", "--no-warn-ignored", "--max-warnings=0", "{{files}}")
+      }
+      effect = "write"
+    }
+  }
+  ["svelte-check"] {
+    dir = "frontend"
+    glob = frontendFiles
+    depends = "frontend-dependencies"
+    check = new CommandSpec {
+      command = "pnpm check"
+      effect = "write"
+    }
+  }
+  ["frontend-unit-tests"] {
+    dir = "frontend"
+    glob = frontendFiles
+    depends = "frontend-dependencies"
+    check = new CommandSpec {
+      command = "pnpm test:unit"
+      effect = "read"
+    }
+  }
+  ["frontend-component-tests"] {
+    dir = "frontend"
+    glob = frontendFiles
+    depends = "frontend-dependencies"
+    profiles = List("slow")
+    check = new CommandSpec {
+      command = "pnpm test:component"
+      effect = "read"
+    }
+  }
+  ["frontend-build"] {
+    dir = "frontend"
+    glob = frontendFiles
+    depends = "svelte-check"
+    profiles = List("slow")
+    check = new CommandSpec {
+      command = "pnpm build"
+      effect = "write"
+    }
+  }
+  ["frontend-e2e-tests"] {
+    dir = "frontend"
+    glob = frontendFiles + List("e2e/**/*.ts", "playwright.config.ts")
+    depends = "frontend-build"
+    profiles = List("slow")
+    check = new CommandSpec {
+      command = "pnpm test:e2e"
+      effect = "write"
+    }
+  }
+}
