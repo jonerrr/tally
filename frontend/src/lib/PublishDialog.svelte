@@ -105,7 +105,6 @@
     margin: auto;
     padding: 0;
     width: min(36rem, calc(100vw - 2rem));
-    max-height: min(80dvh, 42rem);
     border: var(--border);
     border-radius: var(--radius-panel);
     background: var(--color-surface);
@@ -127,6 +126,7 @@
   .dialog-header p { font-size: var(--text-small); margin-block-start: 0.2rem; }
   .diff-groups {
     display: grid;
+    grid-auto-rows: max-content;
     gap: var(--space-3);
     padding: var(--space-4);
     overflow-y: auto;
