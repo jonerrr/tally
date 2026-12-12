@@ -40,12 +40,27 @@ jobs:
           ref: ${{ needs.release-please.outputs.sha }}
           persist-credentials: false
       - name: Build container image
+        shell: bash
         env:
           RELEASE_VERSION: ${{ needs.release-please.outputs.version }}
         run: |
-          podman build --tag localhost/tally:release \
-            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.version=$RELEASE_VERSION" .
+          source_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          metadata=(
+            "title=Tally"
+            "description=Curate IPTV channels and XMLTV listings in a browser and publish a lineup to Plex."
+            "vendor=$GITHUB_REPOSITORY_OWNER"
+            "url=$source_url"
+            "source=$source_url"
+            "version=$RELEASE_VERSION"
+            "revision=$(git rev-parse HEAD)"
+            "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          )
+          flags=()
+          for entry in "${metadata[@]}"; do
+            key_value="org.opencontainers.image.$entry"
+            flags+=(--label "$key_value" --annotation "$key_value")
+          done
+          podman build --format oci --tag localhost/tally:release "${flags[@]}" .
       - name: Push container image to GHCR
         shell: bash
         env:
