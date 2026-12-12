@@ -1,14 +1,24 @@
-export function toggleRange(
-  checked: Set<string>, rows: { id: string }[], id: string, anchor: string | null, extend: boolean
-) {
-  const start = extend ? rows.findIndex((row) => row.id === anchor) : -1;
+export type SelectionAnchor = {
+  id: string;
+  base: Set<string>;
+  mode: 'add' | 'remove';
+};
+
+export function applyRange(
+  checked: Set<string>,
+  rows: { id: string }[],
+  id: string,
+  anchor: SelectionAnchor
+): boolean {
+  const start = rows.findIndex((row) => row.id === anchor.id);
   const end = rows.findIndex((row) => row.id === id);
-  if (end < 0) return anchor;
-  const range = start < 0 ? [rows[end]] : rows.slice(Math.min(start, end), Math.max(start, end) + 1);
-  const enable = !checked.has(id);
+  if (start < 0 || end < 0) return false;
+  const range = rows.slice(Math.min(start, end), Math.max(start, end) + 1);
+  checked.clear();
+  for (const item of anchor.base) checked.add(item);
   for (const row of range) {
-    if (enable) checked.add(row.id);
+    if (anchor.mode === 'add') checked.add(row.id);
     else checked.delete(row.id);
   }
-  return start < 0 ? id : anchor;
+  return true;
 }

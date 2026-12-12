@@ -14,7 +14,7 @@ use super::unpublished::Selection;
 use crate::catalog;
 use crate::sources::import::parse_url;
 
-#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Channel {
     pub id: String,
     pub number: String,

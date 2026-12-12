@@ -60,9 +60,9 @@ fn guide_search_and_auto_matching_normalize_imported_names() {
 
     let streams = r#"[{"stream_id":11,"name":"Émission    locale"}]"#;
     ingest_catalog(path, live_catalog(streams.as_bytes(), "fake-credential")).unwrap();
-    let catalog = catalog::search(path, "", None, 0, 10).unwrap();
+    let catalog = catalog::list(path).unwrap();
     let response = serde_json::to_value(catalog).unwrap();
-    assert_eq!(response["channels"][0]["guide_id"], "ÉMISSION.FR");
+    assert_eq!(response[0]["guide_id"], "ÉMISSION.FR");
 }
 
 fn assert_localized_guide_search(path: &Path) {
@@ -92,17 +92,17 @@ fn catalog_suggests_categories_only_for_clear_group_or_name_matches() {
     let db = catalog::init(data.path()).unwrap();
     db.execute_batch(
         "INSERT INTO source_channels VALUES
-        ('1', 1, 'Game Pass 01', 'NFL Game Pass 🏈', 'game pass 01', 'nfl game pass 🏈', '', NULL, 'https://example/1'),
-        ('2', 2, 'BBC News HD', 'UK', 'bbc news hd', 'uk', '', NULL, 'https://example/2'),
-        ('3', 3, 'Independent', 'Sports & Movies', 'independent', 'sports & movies', '', NULL, 'https://example/3'),
-        ('4', 4, 'Independent', 'UK', 'independent', 'uk', '', NULL, 'https://example/4');"
-    ).unwrap();
-    let rows =
-        serde_json::to_value(catalog::search(data.path(), "", None, 0, 10).unwrap()).unwrap();
-    assert_eq!(rows["channels"][0]["suggested_category"], "Sports");
-    assert_eq!(rows["channels"][1]["suggested_category"], "News");
-    assert!(rows["channels"][2]["suggested_category"].is_null());
-    assert!(rows["channels"][3]["suggested_category"].is_null());
+        ('1', 1, 'Game Pass 01', 'NFL Game Pass 🏈', 'game pass 01', '', NULL, 'https://example/1'),
+        ('2', 2, 'BBC News HD', 'UK', 'bbc news hd', '', NULL, 'https://example/2'),
+        ('3', 3, 'Independent', 'Sports & Movies', 'independent', '', NULL, 'https://example/3'),
+        ('4', 4, 'Independent', 'UK', 'independent', '', NULL, 'https://example/4');",
+    )
+    .unwrap();
+    let rows = serde_json::to_value(catalog::list(data.path()).unwrap()).unwrap();
+    assert_eq!(rows[0]["suggested_category"], "Sports");
+    assert_eq!(rows[1]["suggested_category"], "News");
+    assert!(rows[2]["suggested_category"].is_null());
+    assert!(rows[3]["suggested_category"].is_null());
 }
 
 #[test]

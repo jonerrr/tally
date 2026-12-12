@@ -1,10 +1,12 @@
+use std::io::Write;
 use std::path::Path;
 
 use axum::extract::{Path as RoutePath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -22,7 +24,6 @@ pub fn router() -> Router<AppState> {
         .route("/lineup", get(published_lineup))
         .route("/refresh", post(refresh))
         .route("/catalog", get(catalog))
-        .route("/categories", get(categories))
         .route("/guide-entries", get(guide_entries))
         .route("/images/channels/{id}", get(channel_logo))
         .route("/channel-test", post(test_channel))
@@ -112,37 +113,68 @@ async fn refresh(State(app): State<AppState>) -> ApiResult {
     Ok(Json(report).into_response())
 }
 
-#[derive(Deserialize)]
-struct CatalogQuery {
-    #[serde(default)]
-    q: String,
-    category: Option<String>,
-    #[serde(default)]
-    offset: u32,
-    limit: Option<u32>,
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|entry| {
+            let mut parts = entry.split(';').map(str::trim);
+            let Some(encoding) = parts.next() else {
+                return false;
+            };
+            if !encoding.eq_ignore_ascii_case("gzip") && !encoding.eq_ignore_ascii_case("x-gzip") {
+                return false;
+            }
+            !parts.any(|param| {
+                param
+                    .strip_prefix("q=")
+                    .or_else(|| param.strip_prefix("Q="))
+                    .and_then(|q| q.trim().parse::<f32>().ok())
+                    .is_some_and(|q| q <= 0.0)
+            })
+        })
 }
 
-async fn catalog(State(app): State<AppState>, Query(query): Query<CatalogQuery>) -> ApiResult {
-    database(&app, move |path| {
-        catalog::search(
-            path,
-            &query.q,
-            query.category.as_deref(),
-            query.offset,
-            query.limit.unwrap_or(30).clamp(1, 100),
-        )
+async fn catalog(State(app): State<AppState>, headers: HeaderMap) -> ApiResult {
+    let compress = accepts_gzip(&headers);
+    let path = app.store.data_dir().to_owned();
+    let body = tokio::task::spawn_blocking(move || -> crate::Result<Vec<u8>> {
+        let channels = catalog::list(&path)?;
+        let json = serde_json::to_vec(&channels)?;
+        if !compress {
+            return Ok(json);
+        }
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&json)?;
+        Ok(encoder.finish()?)
     })
     .await
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(api_error)?;
+
+    let mut response = (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::VARY, "Accept-Encoding"),
+        ],
+        body,
+    )
+        .into_response();
+    if compress {
+        response.headers_mut().insert(
+            header::CONTENT_ENCODING,
+            header::HeaderValue::from_static("gzip"),
+        );
+    }
+    Ok(response)
 }
 
 #[derive(Deserialize)]
 struct GuideQuery {
     #[serde(default)]
     q: String,
-}
-
-async fn categories(State(app): State<AppState>) -> ApiResult {
-    database(&app, catalog::categories).await
 }
 
 async fn guide_entries(State(app): State<AppState>, Query(query): Query<GuideQuery>) -> ApiResult {

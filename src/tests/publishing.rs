@@ -55,8 +55,8 @@ fn injects_plex_category_only_when_missing_and_preserves_on_refresh() {
         )
         .unwrap();
     connection.execute_batch(
-        "INSERT INTO source_channels VALUES ('g1', 1, 'Game 1', 'Sports', 'game 1', 'sports', 's1', NULL, 'http://example/1');
-         INSERT INTO source_channels VALUES ('g2', 2, 'Game 2', 'Sports', 'game 2', 'sports', 's2', NULL, 'http://example/2');
+        "INSERT INTO source_channels VALUES ('g1', 1, 'Game 1', 'Sports', 'game 1', 's1', NULL, 'http://example/1');
+         INSERT INTO source_channels VALUES ('g2', 2, 'Game 2', 'Sports', 'game 2', 's2', NULL, 'http://example/2');
          INSERT INTO guide_channels VALUES ('s1', 'Sports 1', 'sports 1', 's1'), ('s2', 'Sports 2', 'sports 2', 's2');",
     ).unwrap();
     fs::create_dir(path.join("guides")).unwrap();
@@ -74,7 +74,10 @@ fn injects_plex_category_only_when_missing_and_preserves_on_refresh() {
     crate::lineup::unpublished::save(
         path,
         serde_json::from_str(
-            r#"{"channels":[{"id":"g1","number":"201","category":"Sports"},{"id":"g2","number":"202","category":"Sports"}]}"#,
+            r#"{"groups":[{"id":"sports","name":"Sports","start_number":201,"entries":[
+                {"id":"g1","category":"Sports"},
+                {"id":"g2","category":"Sports"}
+            ]}]}"#,
         )
         .unwrap(),
     )
@@ -136,7 +139,7 @@ fn a_failed_guide_build_leaves_the_previous_publication_current() {
         )
         .unwrap();
     connection.execute_batch(
-        "INSERT INTO source_channels VALUES ('news', 1, 'News feed', 'News', 'news feed', 'news', 'news', NULL, 'http://example/credential/news');
+        "INSERT INTO source_channels VALUES ('news', 1, 'News feed', 'News', 'news feed', 'news', NULL, 'http://example/credential/news');
          INSERT INTO guide_channels VALUES ('news', 'News', 'news', 'news');",
     ).unwrap();
     fs::create_dir(path.join("guides")).unwrap();
@@ -144,7 +147,7 @@ fn a_failed_guide_build_leaves_the_previous_publication_current() {
     fs::write(&archive, b"<tv><channel id=\"news\"><display-name>News</display-name></channel><programme start=\"20261130120000 +0000\" channel=\"news\"><title>Today</title></programme></tv>").unwrap();
     crate::lineup::unpublished::save(
         path,
-        serde_json::from_str(r#"{"channels":[{"id":"news","number":"401","category":"News"}]}"#)
+        serde_json::from_str(r#"{"groups":[{"id":"g","name":"News","start_number":401,"entries":[{"id":"news","category":"News"}]}]}"#)
             .unwrap(),
     )
     .unwrap();
@@ -186,8 +189,8 @@ fn refresh_uses_published_guide_ids_and_replaces_only_the_listings() {
         )
         .unwrap();
     connection.execute_batch(
-        "INSERT INTO source_channels VALUES ('news', 1, 'News feed', 'News', 'news feed', 'news', 'east', NULL, 'http://example/news');
-         INSERT INTO source_channels VALUES ('local', 2, 'Local feed', 'News', 'local feed', 'news', 'local', NULL, 'http://example/local');
+        "INSERT INTO source_channels VALUES ('news', 1, 'News feed', 'News', 'news feed', 'east', NULL, 'http://example/news');
+         INSERT INTO source_channels VALUES ('local', 2, 'Local feed', 'News', 'local feed', 'local', NULL, 'http://example/local');
          INSERT INTO guide_channels VALUES
            ('east', 'News East', 'news east', 'east'), ('west', 'News West', 'news west', 'west'),
            ('local', 'Local News', 'local news', 'local');",
@@ -202,12 +205,17 @@ fn refresh_uses_published_guide_ids_and_replaces_only_the_listings() {
     crate::lineup::unpublished::save(
         path,
         serde_json::from_str(
-            r#"{"channels":[{"id":"news","number":"401"},{"id":"local","number":"402"}]}"#,
+            r#"{"groups":[
+                {"id":"g2","name":"Second","start_number":402,"entries":[{"id":"local"}]},
+                {"id":"g1","name":"First","start_number":401,"entries":[{"id":"news"}]}
+            ]}"#,
         )
         .unwrap(),
     )
     .unwrap();
     let (lineup, _) = publish_saved(path).unwrap();
+    assert_eq!(lineup.lineup.channels[0].number, "401");
+    assert_eq!(lineup.lineup.channels[1].number, "402");
     let lineup_path = path.join("published/lineup.json");
     let programs_path = lineup.programs_path(path);
     let saved_manifest = fs::read_to_string(&lineup_path).unwrap();
@@ -215,7 +223,7 @@ fn refresh_uses_published_guide_ids_and_replaces_only_the_listings() {
     // Editing the unpublished draft must not affect guide refresh for the published lineup.
     crate::lineup::unpublished::save(
         path,
-        serde_json::from_str(r#"{"channels":[{"id":"news","number":"499","guide_id":"west"}]}"#)
+        serde_json::from_str(r#"{"groups":[{"id":"g1","name":"First","start_number":499,"entries":[{"id":"news","guide_id":"west"}]}]}"#)
             .unwrap(),
     )
     .unwrap();

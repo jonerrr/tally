@@ -12,7 +12,6 @@ CREATE TABLE IF NOT EXISTS source_channels (
     name TEXT NOT NULL,
     group_name TEXT NOT NULL,
     name_key TEXT NOT NULL,
-    group_key TEXT NOT NULL,
     tvg_id TEXT NOT NULL,
     logo TEXT,
     stream_url TEXT NOT NULL
@@ -29,12 +28,21 @@ CREATE TABLE IF NOT EXISTS guide_channels (
 
 CREATE INDEX IF NOT EXISTS guide_channels_name_key ON guide_channels (name_key);
 
-CREATE TABLE IF NOT EXISTS unpublished_channels (
-    position INTEGER NOT NULL,
+CREATE TABLE IF NOT EXISTS unpublished_groups (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    start_number INTEGER NOT NULL UNIQUE CHECK (start_number >= 1)
+);
+
+CREATE TABLE IF NOT EXISTS unpublished_entries (
     channel_id TEXT PRIMARY KEY,
-    number TEXT NOT NULL UNIQUE,
+    group_id TEXT NOT NULL REFERENCES unpublished_groups(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
     name_override TEXT,
     original_name TEXT NOT NULL,
     guide_override TEXT,
     category TEXT
 );
+
+CREATE INDEX IF NOT EXISTS unpublished_entries_group_position
+    ON unpublished_entries (group_id, position);

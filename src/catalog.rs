@@ -16,19 +16,7 @@ pub(crate) const AUTO_GUIDE: &str =
     "COALESCE(exact.guide_id, named.guide_id, NULLIF(channel.tvg_id, ''))";
 
 #[derive(Serialize)]
-pub struct Category {
-    name: String,
-    channels: i64,
-}
-
-#[derive(Serialize)]
-pub struct CatalogPage {
-    channels: Vec<CatalogChannel>,
-    total: i64,
-}
-
-#[derive(Serialize)]
-struct CatalogChannel {
+pub struct CatalogChannel {
     id: String,
     name: String,
     category: String,
@@ -62,73 +50,36 @@ pub fn catalog_ready(connection: &Connection) -> crate::Result<bool> {
     )?)
 }
 
-pub fn categories(data_dir: &Path) -> crate::Result<Vec<Category>> {
+pub fn list(data_dir: &Path) -> crate::Result<Vec<CatalogChannel>> {
     let connection = open_read_only(data_dir)?;
-    let mut query = connection.prepare(
-        "SELECT group_name, COUNT(*) FROM source_channels
-         GROUP BY group_name ORDER BY group_name COLLATE NOCASE, group_name",
-    )?;
-    Ok(query
+    let mut statement = connection.prepare(&format!(
+        "WITH {GUIDE_NAMES}
+        SELECT channel.id, channel.name, channel.group_name, resolved.guide_id, resolved.name,
+            exact.guide_id IS NULL AND coalesce(named.matches, 0)>1,
+            channel.logo IS NOT NULL
+        FROM source_channels AS channel
+        LEFT JOIN guide_channels AS exact ON exact.guide_id=channel.tvg_id
+        LEFT JOIN guide_names AS named ON named.name_key=channel.name_key
+        LEFT JOIN guide_channels AS resolved ON resolved.guide_id={AUTO_GUIDE}
+        ORDER BY channel.position, channel.id"
+    ))?;
+    let channels = statement
         .query_map([], |row| {
-            Ok(Category {
-                name: row.get(0)?,
-                channels: row.get(1)?,
+            let name: String = row.get(1)?;
+            let category: String = row.get(2)?;
+            Ok(CatalogChannel {
+                id: row.get(0)?,
+                suggested_category: suggested_category(&category, &name),
+                name,
+                category,
+                guide_id: row.get(3)?,
+                guide_name: row.get(4)?,
+                guide_ambiguous: row.get(5)?,
+                has_logo: row.get(6)?,
             })
         })?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-pub fn search(
-    data_dir: &Path,
-    query: &str,
-    category: Option<&str>,
-    offset: u32,
-    limit: u32,
-) -> crate::Result<CatalogPage> {
-    const FILTER: &str = "(?2 IS NULL OR group_name=?2)
-        AND (instr(name_key, ?1)>0 OR instr(group_key, ?1)>0)";
-    let mut connection = open_read_only(data_dir)?;
-    let snapshot = connection.transaction()?;
-    let search = normalized(query);
-    let total = snapshot.query_row(
-        &format!("SELECT COUNT(*) FROM source_channels WHERE {FILTER}"),
-        params![search, category],
-        |row| row.get(0),
-    )?;
-    let channels = {
-        let mut statement = snapshot.prepare(&format!(
-            "WITH page AS (
-                SELECT id, name, group_name, name_key, tvg_id, logo, position FROM source_channels
-                WHERE {FILTER} ORDER BY position, id LIMIT ?3 OFFSET ?4
-            ), {GUIDE_NAMES}
-            SELECT channel.id, channel.name, channel.group_name, resolved.guide_id, resolved.name,
-                exact.guide_id IS NULL AND coalesce(named.matches, 0)>1,
-                channel.logo IS NOT NULL
-            FROM page AS channel
-            LEFT JOIN guide_channels AS exact ON exact.guide_id=channel.tvg_id
-            LEFT JOIN guide_names AS named ON named.name_key=channel.name_key
-            LEFT JOIN guide_channels AS resolved ON resolved.guide_id={AUTO_GUIDE}
-            ORDER BY channel.position, channel.id"
-        ))?;
-        statement
-            .query_map(params![search, category, limit, offset], |row| {
-                let name: String = row.get(1)?;
-                let category: String = row.get(2)?;
-                Ok(CatalogChannel {
-                    id: row.get(0)?,
-                    suggested_category: suggested_category(&category, &name),
-                    name,
-                    category,
-                    guide_id: row.get(3)?,
-                    guide_name: row.get(4)?,
-                    guide_ambiguous: row.get(5)?,
-                    has_logo: row.get(6)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?
-    };
-    snapshot.commit()?;
-    Ok(CatalogPage { channels, total })
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(channels)
 }
 
 fn suggested_category(group: &str, name: &str) -> Option<&'static str> {
@@ -200,7 +151,7 @@ pub fn search_guide(data_dir: &Path, query: &str) -> crate::Result<Vec<GuideEntr
         .collect::<rusqlite::Result<_>>()?)
 }
 
-pub(crate) const SCHEMA_VERSION: i64 = 4;
+pub(crate) const SCHEMA_VERSION: i64 = 5;
 
 pub(crate) fn init(data_dir: &Path) -> crate::Result<Connection> {
     let path = data_dir.join("catalog.sqlite3");
@@ -215,6 +166,7 @@ pub(crate) fn init(data_dir: &Path) -> crate::Result<Connection> {
     let mut connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(10))?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let existing_tables: i64 = transaction.query_row(
@@ -241,6 +193,7 @@ pub(crate) fn open(data_dir: &Path) -> crate::Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_WRITE,
     )?;
     connection.busy_timeout(Duration::from_secs(10))?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
     Ok(connection)
 }
 

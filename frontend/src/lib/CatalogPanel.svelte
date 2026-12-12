@@ -1,171 +1,288 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { toggleRange } from './selection';
   import { SvelteSet } from 'svelte/reactivity';
-  import { api, debouncedRequest, hideBrokenIcon, logoUrl, type CatalogChannel, type CatalogPage, type Category } from './editor';
+  import CategoryCombobox, { type ComboboxCategory } from './CategoryCombobox.svelte';
+  import VirtualList from './VirtualList.svelte';
+  import { applyRange, type SelectionAnchor } from './selection';
+  import {
+    hideBrokenIcon,
+    logoUrl,
+    normalizeSearch,
+    type CatalogChannel,
+    type UnpublishedGroup
+  } from './editor';
 
-  let { selected, onadd, disabled, refreshTick = 0 }:
-    { selected: Set<string>; onadd: (channels: CatalogChannel[]) => void; disabled: boolean; refreshTick?: number } = $props();
+  type IndexedCatalogChannel = CatalogChannel & { searchText: string };
 
-  const limit = 25;
-  let categories = $state<Category[]>([]);
+  let {
+    channels,
+    catalogReady,
+    groups,
+    destinationGroupId,
+    ondestinationchange,
+    selected,
+    onadd,
+    disabled
+  }: {
+    channels: CatalogChannel[];
+    catalogReady: boolean;
+    groups: UnpublishedGroup[];
+    destinationGroupId: string | null;
+    ondestinationchange: (groupId: string) => void;
+    selected: Set<string>;
+    onadd: (channels: CatalogChannel[]) => void;
+    disabled: boolean;
+  } = $props();
+
   let query = $state('');
   let category = $state<string | null>(null);
-  let offset = $state(0);
-  let result = $state<CatalogPage>({ channels: [], total: 0 });
-  let loading = $state(true);
-  let error = $state('');
-  let categoryError = $state('');
-  let anchor: string | null = null;
+  let anchor: SelectionAnchor | null = null;
+  let listRef = $state<VirtualList<IndexedCatalogChannel>>();
   const checked = new SvelteSet<string>();
-  const availableRows = $derived(result.channels.filter((channel) => !selected.has(channel.id)));
-  const checkedRows = $derived(availableRows.filter((channel) => checked.has(channel.id)));
 
-  const fetcher = debouncedRequest<CatalogPage>(
-    (value) => {
-      if (offset > 0 && offset >= value.total) {
-        offset = Math.max(0, Math.floor((value.total - 1) / limit) * limit);
-        search();
-        return;
-      }
-      result = value;
-    },
-    (message) => { error = message; },
-    () => { loading = false; }
+  const categoryCollator = new Intl.Collator('en', { sensitivity: 'base' });
+
+  const allChannels = $derived<IndexedCatalogChannel[]>(
+    channels.map((row) => ({
+      ...row,
+      searchText: normalizeSearch(`${row.name} ${row.category}`)
+    }))
   );
 
-  $effect(() => {
-    void refreshTick;
-    const request = new AbortController();
-    untrack(() => {
-      categoryError = '';
-      void api<Category[]>('/categories', { signal: request.signal })
-        .then((value) => {
-          if (request.signal.aborted) return;
-          categories = value;
-          if (category !== null && !value.some((item) => item.name === category)) {
-            category = null;
-            offset = 0;
-            search();
-          }
-        })
-        .catch((failure) => { if (!request.signal.aborted) categoryError = failure.message; });
-      search();
-    });
-    return () => { request.abort(); fetcher.cancel(); };
+  const categories = $derived.by<ComboboxCategory[]>(() => {
+    const counts = new Map<string, number>();
+    for (const channel of allChannels) {
+      counts.set(channel.category, (counts.get(channel.category) ?? 0) + 1);
+    }
+    return [...counts.entries()]
+      .map(([name, count]) => ({ name, channels: count }))
+      .toSorted((a, b) => {
+        const cmp = categoryCollator.compare(a.name, b.name);
+        if (cmp !== 0) return cmp;
+        return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+      });
   });
 
-  function search() {
+  const normalizedQuery = $derived(normalizeSearch(query));
+
+  const filteredChannels = $derived.by(() => {
+    return allChannels.filter((channel) => {
+      if (category !== null && channel.category !== category) return false;
+      if (normalizedQuery && !channel.searchText.includes(normalizedQuery)) return false;
+      return true;
+    });
+  });
+
+  const availableRows = $derived(filteredChannels.filter((channel) => !selected.has(channel.id)));
+  const checkedRows = $derived(availableRows.filter((channel) => checked.has(channel.id)));
+
+  $effect(() => {
+    const list = channels;
+    untrack(() => {
+      if (category !== null && !list.some((row) => row.category === category)) {
+        category = null;
+      }
+      anchor = null;
+      checked.clear();
+    });
+  });
+
+  function clearFilterState() {
     anchor = null;
     checked.clear();
-    const params = new URLSearchParams({ q: query, offset: String(offset), limit: String(limit) });
-    if (category !== null) params.set('category', category);
-    loading = true;
-    error = '';
-    fetcher.run(`/catalog?${params}`);
+    listRef?.scrollToTop();
   }
 
   function addRows(rows: CatalogChannel[]) {
-    for (const row of rows) checked.delete(row.id);
+    if (rows.length > 100 && !window.confirm(`Add ${rows.length.toLocaleString()} channels to your lineup?`)) {
+      return;
+    }
+    for (const row of rows) {
+      checked.delete(row.id);
+      if (anchor?.id === row.id) anchor = null;
+    }
     onadd(rows);
   }
 
-  function toggleRow(id: string, extend: boolean) {
-    anchor = toggleRange(checked, availableRows, id, anchor, extend);
+  function handleRowClick(id: string, event: MouseEvent & { currentTarget: HTMLInputElement }) {
+    if (event.shiftKey && anchor && availableRows.some((row) => row.id === anchor!.id)) {
+      if (applyRange(checked, availableRows, id, anchor)) {
+        event.currentTarget.checked = checked.has(id);
+        return;
+      }
+    }
+    const enable = !checked.has(id);
+    if (enable) checked.add(id);
+    else checked.delete(id);
+    anchor = { id, base: new Set(checked), mode: enable ? 'add' : 'remove' };
+    event.currentTarget.checked = checked.has(id);
   }
 
-  function checkPage(enabled: boolean) {
+  function checkAll(enabled: boolean) {
     anchor = null;
     checked.clear();
     if (enabled) {
       for (const row of availableRows) checked.add(row.id);
     }
   }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.key !== 'Escape' || !checkedRows.length) return;
+    if (
+      event.target instanceof HTMLElement
+      && event.target.closest('dialog, input:not([type="checkbox"]), select, textarea')
+    ) {
+      return;
+    }
+    event.preventDefault();
+    anchor = null;
+    checked.clear();
+  }
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 <section class="editor-panel catalog" aria-labelledby="catalog-heading">
   <div class="panel-heading">
     <div>
       <h2 id="catalog-heading">Catalog</h2>
     </div>
-    {#if !loading && !error}<span class="count">{result.total.toLocaleString()} channels</span>{/if}
+    <span class="count">
+      {#if catalogReady}
+        {#if filteredChannels.length !== allChannels.length}
+          {filteredChannels.length.toLocaleString()} of {allChannels.length.toLocaleString()}
+        {:else}
+          {allChannels.length.toLocaleString()} channels
+        {/if}
+      {:else}
+        Unavailable
+      {/if}
+    </span>
   </div>
-  <div class="panel-filters filters">
-    <label>
-      Search catalog
-      <input type="search" placeholder="Channel name or category"
-        bind:value={() => query, (value) => { query = value; offset = 0; search(); }} />
-    </label>
-    <label>
-      <span id="catalog-category-label">Category</span>
-      <select aria-labelledby="catalog-category-label"
-        bind:value={() => category, (value) => { category = value; offset = 0; search(); }}>
-        <option value={null}>All categories</option>
-        {#each categories as item (item.name)}
-          <option value={item.name}>{item.name || 'Uncategorized'} ({item.channels})</option>
-        {/each}
-      </select>
-    </label>
-  </div>
-  {#if categoryError}<p class="panel-message error" role="status">{categoryError}</p>{/if}
-  <div class="results" aria-busy={loading}>
-    {#if loading}
-      <p class="panel-message muted" role="status">Searching channels…</p>
-    {:else if error}
-      <p class="panel-message error" role="alert">{error}</p>
-    {:else if !result.channels.length}
-      <p class="panel-message muted" role="status">No channels match your filters.</p>
-    {:else}
-      {#if availableRows.length}
+  {#if !catalogReady}
+    <p class="panel-message muted" role="status">The channel catalog is currently unavailable.</p>
+  {:else}
+    <div class="panel-filters filters">
+      <label>
+        Search catalog
+        <input
+          type="search"
+          placeholder="Channel name or category"
+          bind:value={
+            () => query,
+            (value) => {
+              query = value;
+              clearFilterState();
+            }
+          }
+        />
+      </label>
+      <label>
+        <span id="catalog-category-label">Category</span>
+        <CategoryCombobox
+          {categories}
+          totalChannels={allChannels.length}
+          value={category}
+          labelId="catalog-category-label"
+          onchange={(next) => {
+            category = next;
+            clearFilterState();
+          }}
+        />
+      </label>
+      {#if groups.length > 0}
+        <label class="destination-field">
+          Add to group
+          <select
+            value={destinationGroupId ?? ''}
+            {disabled}
+            onchange={(event) => ondestinationchange(event.currentTarget.value)}
+          >
+            {#each groups as group (group.id)}
+              <option value={group.id}>
+                {group.name || 'Untitled group'} (starts at {group.start_number})
+              </option>
+            {/each}
+          </select>
+        </label>
+      {/if}
+    </div>
+    <div class="results">
+      {#if !filteredChannels.length}
+        <p class="panel-message muted" role="status">No channels match your filters.</p>
+      {:else}
         <div class="batch-controls">
-          {const allChecked = $derived(checkedRows.length === availableRows.length)}
+          {const allChecked = $derived(availableRows.length > 0 && checkedRows.length === availableRows.length)}
           <label class="check-label">
-            <input type="checkbox" checked={allChecked} indeterminate={checkedRows.length > 0 && !allChecked}
-              {disabled} onchange={(event) => checkPage(event.currentTarget.checked)} />
-            Select this page
+            <input
+              type="checkbox"
+              checked={allChecked}
+              indeterminate={checkedRows.length > 0 && !allChecked}
+              disabled={disabled || availableRows.length === 0}
+              onchange={(event) => checkAll(event.currentTarget.checked)}
+            />
+            Select all ({availableRows.length.toLocaleString()})
           </label>
-          <button class={['editor-button small batch-add', { unselected: !checkedRows.length }]}
-            data-max-label={`Add selected (${limit})`} type="button"
-            disabled={disabled || !checkedRows.length} onclick={() => addRows(checkedRows)}>
+          <button
+            class={['editor-button small batch-add', { unselected: !checkedRows.length }]}
+            data-max-label={`Add selected (${Math.max(999, allChannels.length)})`}
+            type="button"
+            disabled={disabled || !checkedRows.length}
+            tabindex={checkedRows.length ? undefined : -1}
+            aria-hidden={!checkedRows.length}
+            onclick={() => addRows(checkedRows)}
+          >
             <span>Add selected ({checkedRows.length})</span>
           </button>
         </div>
-      {/if}
-      <ul class="channel-list">
-        {#each result.channels as channel (channel.id)}
-          <li class="batch-row">
+        <VirtualList
+          bind:this={listRef}
+          items={filteredChannels}
+          itemHeight={56}
+          getKey={(channel) => channel.id}
+          class="channel-list"
+          role="list"
+          ariaLabel="Catalog channels"
+        >
+          {#snippet row(channel)}
             {const inLineup = $derived(selected.has(channel.id))}
-            <div class="channel-row-info">
-              <input class="row-hit" type="checkbox" aria-label={`Select ${channel.name}`} checked={!inLineup && checked.has(channel.id)}
-                disabled={disabled || inLineup}
-                onclick={(event) => toggleRow(channel.id, event.shiftKey)} />
-              <span class="row-check" aria-hidden="true"></span>
-              {#if channel.has_logo}
-                <img class="channel-icon" src={logoUrl(channel.id)} alt="" loading="lazy" width="24" height="24"
-                  onerror={hideBrokenIcon} />
-              {/if}
-              <div class="channel-summary">
-                <strong>{channel.name}</strong>
-                <span>{channel.category || 'Uncategorized'}</span>
+            <div class="catalog-row batch-row" role="listitem">
+              <div class="channel-row-info">
+                <input
+                  class="row-hit"
+                  type="checkbox"
+                  aria-label={`Select ${channel.name}`}
+                  checked={!inLineup && checked.has(channel.id)}
+                  disabled={disabled || inLineup}
+                  onclick={(event) => handleRowClick(channel.id, event)}
+                />
+                {#if channel.has_logo}
+                  <img
+                    class="channel-icon"
+                    src={logoUrl(channel.id)}
+                    alt=""
+                    loading="lazy"
+                    width="24"
+                    height="24"
+                    onerror={hideBrokenIcon}
+                  />
+                {/if}
+                <div class="channel-summary">
+                  <strong title={channel.name}>{channel.name}</strong>
+                  <span title={channel.category || 'Uncategorized'}>{channel.category || 'Uncategorized'}</span>
+                </div>
               </div>
+              <button
+                class="editor-button small add-btn"
+                type="button"
+                disabled={disabled || inLineup}
+                aria-label={inLineup ? `${channel.name} added` : `Add ${channel.name}`}
+                onclick={() => addRows([channel])}
+              >{inLineup ? 'Added' : 'Add'}</button>
             </div>
-            <button class="editor-button small" type="button" disabled={disabled || inLineup}
-              aria-label={inLineup ? `${channel.name} added` : `Add ${channel.name}`}
-              onclick={() => addRows([channel])}>{inLineup ? 'Added' : 'Add'}</button>
-          </li>
-        {/each}
-      </ul>
-    {/if}
-  </div>
-  {#if result.total > limit}
-    <div class="pagination">
-      <p class="muted">{offset + 1}–{Math.min(offset + limit, result.total)} of {result.total.toLocaleString()}</p>
-      <div class="actions">
-        <button class="editor-button small" type="button" disabled={loading || offset === 0}
-          onclick={() => { offset -= limit; search(); }}>Previous</button>
-        <button class="editor-button small" type="button" disabled={loading || offset + limit >= result.total}
-          onclick={() => { offset += limit; search(); }}>Next</button>
-      </div>
+          {/snippet}
+        </VirtualList>
+      {/if}
     </div>
   {/if}
 </section>
@@ -182,7 +299,12 @@
     gap: var(--space-2);
   }
   @container (inline-size >= 29rem) {
-    .filters { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
+    .filters {
+      grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+    }
+    .destination-field {
+      grid-column: 1 / -1;
+    }
   }
   .results {
     display: flex;
@@ -190,22 +312,20 @@
     flex: 1;
     min-height: 0;
   }
-  .channel-list {
+  .catalog :global(.channel-list) {
     flex: 1;
     min-height: 0;
-    padding: 0;
-    margin: 0;
-    list-style: none;
     max-height: 32rem;
-    overflow-y: auto;
     scrollbar-gutter: stable;
+    user-select: none;
   }
-  .channel-list li {
+  .catalog-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: var(--space-3);
-    padding: var(--space-2) var(--space-3);
+    height: 100%;
+    padding: 0 var(--space-3);
     border-block-start: var(--border);
   }
   .channel-row-info {
@@ -213,38 +333,63 @@
     align-items: center;
     gap: var(--space-2);
     min-width: 0;
+    flex: 1;
   }
-  .channel-summary { display: grid; gap: 0.125rem; min-width: 0; overflow-wrap: anywhere; }
-  .channel-summary span { color: var(--color-muted); font-size: var(--text-small); }
+  .channel-summary {
+    display: grid;
+    gap: 0.1rem;
+    min-width: 0;
+  }
+  .channel-summary strong,
+  .channel-summary span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .channel-summary span {
+    color: var(--color-muted);
+    font-size: var(--text-small);
+  }
+  .add-btn {
+    flex: none;
+    min-width: 4.5rem;
+  }
   .batch-controls {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
+    justify-content: space-between;
     gap: var(--space-2) var(--space-3);
     padding: 0 var(--space-3) var(--space-2);
   }
-  .check-label { display: flex; align-items: center; gap: var(--space-2); }
+  .check-label {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    white-space: nowrap;
+  }
   .batch-add {
     display: inline-grid;
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
-  .batch-add::before, .batch-add span { grid-area: 1 / 1; }
-  .batch-add::before { content: attr(data-max-label); visibility: hidden; }
-  .batch-add.unselected { visibility: hidden; }
-  .pagination {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-3);
-    padding: var(--space-2) var(--space-3);
-    margin-block-start: auto;
-    border-block-start: var(--border);
-    font-size: var(--text-small);
+  .batch-add::before,
+  .batch-add span {
+    grid-area: 1 / 1;
+  }
+  .batch-add::before {
+    content: attr(data-max-label);
+    visibility: hidden;
+  }
+  .batch-add.unselected {
+    visibility: hidden;
   }
   @media (width >= 65rem) {
-    .catalog { height: 100%; }
-    .channel-list { max-height: none; }
+    .catalog {
+      height: 100%;
+    }
+    .catalog :global(.channel-list) {
+      max-height: none;
+    }
   }
 </style>

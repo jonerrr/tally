@@ -345,11 +345,10 @@ async fn m3u_refresh_imports_relative_streams_matches_xmltv_and_preserves_the_la
     let report = refresher.refresh().await.unwrap();
     assert!(report.catalog_updated);
     assert_eq!(report.guide_updated, Some(true));
-    let page =
-        || serde_json::to_value(catalog::search(data.path(), "", None, 0, 10).unwrap()).unwrap();
+    let page = || serde_json::to_value(catalog::list(data.path()).unwrap()).unwrap();
     let first = page();
-    assert_eq!(first["total"], 1);
-    let channel = &first["channels"][0];
+    assert_eq!(first.as_array().unwrap().len(), 1);
+    let channel = &first[0];
     assert_eq!(channel["guide_name"], "Sports 1");
     assert_eq!(channel["category"], "Sports");
     assert_eq!(channel["name"], "Match feed");

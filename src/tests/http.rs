@@ -75,7 +75,7 @@ async fn tuner_and_editor_serve_separate_routes() {
             "catalog_ready": false,
             "unpublished": [],
             "has_publication": false,
-            "draft": {"channels": []}
+            "draft": {"groups": []}
         })
     );
     for path in ["/discover.json", "/device.xml", "/healthz"] {
@@ -118,9 +118,9 @@ async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishin
     .unwrap();
     db.execute_batch(
         "INSERT INTO source_channels VALUES
-           ('one',1,'Exact News','News','exact news','news','', NULL, 'https://provider.test/private'),
-           ('two',2,'Regional News','News','regional news','news','', 'https://provider.test/logo.png', 'https://provider.test/private'),
-           ('three',3,'Sports','Sports','sports','sports','', NULL, 'https://provider.test/private');
+           ('one',1,'Exact News','News','exact news','', NULL, 'https://provider.test/private'),
+           ('two',2,'Regional News','News','regional news','', 'https://provider.test/logo.png', 'https://provider.test/private'),
+           ('three',3,'Sports','Sports','sports','', NULL, 'https://provider.test/private');
          INSERT INTO guide_channels VALUES
            ('news','Exact News','exact news','news'), ('east','Regional News','regional news','east'),
            ('west','Regional News','regional news','west');"
@@ -144,12 +144,40 @@ async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishin
     let app = server::editor_router(state.clone(), &path.join("frontend"));
     let tuner = server::tuner_router(state);
 
-    let catalog = request_json(&app, "/api/catalog?category=News&limit=1&offset=1").await;
-    assert_eq!(catalog["total"], 2);
-    assert_eq!(catalog["channels"][0]["id"], "two");
-    assert_eq!(catalog["channels"][0]["guide_ambiguous"], true);
-    assert_eq!(catalog["channels"][0]["has_logo"], true);
+    let catalog = request_json(&app, "/api/catalog").await;
+    let catalog_rows = catalog.as_array().unwrap();
+    assert_eq!(catalog_rows.len(), 3);
+    assert_eq!(catalog_rows[1]["id"], "two");
+    assert_eq!(catalog_rows[1]["guide_ambiguous"], true);
+    assert_eq!(catalog_rows[1]["has_logo"], true);
     assert!(!catalog.to_string().contains("private"));
+
+    let gzip_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/catalog")
+                .header(header::HOST, "different.example")
+                .header(header::ACCEPT_ENCODING, "gzip, deflate")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gzip_response.status(), StatusCode::OK);
+    assert_eq!(gzip_response.headers()[header::CONTENT_ENCODING], "gzip");
+    assert_eq!(gzip_response.headers()[header::VARY], "Accept-Encoding");
+    let compressed = to_bytes(gzip_response.into_body(), 256 * 1024)
+        .await
+        .unwrap();
+    let mut decoder = flate2::read::GzDecoder::new(&compressed[..]);
+    let mut decompressed = String::new();
+    std::io::Read::read_to_string(&mut decoder, &mut decompressed).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&decompressed).unwrap(),
+        catalog
+    );
     let guide_options = request_json(&app, "/api/guide-entries?q=regional").await;
     assert_eq!(guide_options.as_array().unwrap().len(), 2);
 
@@ -168,26 +196,40 @@ async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishin
 
     let unpublished = "/api/unpublished";
     let publish = "/api/publish";
-    let save = |number: &str| {
+    let save = |second_start: u32| {
         json!({
-            "channels": [
-                {"id":"one","number":"101"},
-                {"id":"two","number": number,"guide_id":"west","category":"News"}
+            "groups": [
+                {
+                    "id": "g-one",
+                    "name": "News One",
+                    "start_number": 101,
+                    "entries": [
+                        {"id":"one"}
+                    ]
+                },
+                {
+                    "id": "g-two",
+                    "name": "News Two",
+                    "start_number": second_start,
+                    "entries": [
+                        {"id":"two","guide_id":"west","category":"News"}
+                    ]
+                }
             ]
         })
     };
-    let first = mutation(&app, "PUT", unpublished, save("102")).await;
+    let first = mutation(&app, "PUT", unpublished, save(102)).await;
     let first: Value = serde_json::from_str(&read_text(first).await).unwrap();
-    assert_eq!(first[0]["guide_id"], "news");
-    assert_eq!(first[0]["guide_override"], Value::Null);
-    assert_eq!(first[1]["guide_override"], "west");
-    assert_eq!(first[1]["has_logo"], true);
+    assert_eq!(first[0]["entries"][0]["guide_id"], "news");
+    assert_eq!(first[0]["entries"][0]["guide_override"], Value::Null);
+    assert_eq!(first[1]["entries"][0]["guide_override"], "west");
+    assert_eq!(first[1]["entries"][0]["has_logo"], true);
 
     let invalid = mutation(
         &app,
         "PUT",
         unpublished,
-        json!({ "channels": [{"id": "one", "number": "abc"}] }),
+        json!({ "groups": [{"id": "g1", "name": "Bad", "start_number": 0, "entries": [{"id": "one"}]}] }),
     )
     .await;
     assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -196,14 +238,14 @@ async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishin
         &app,
         "PUT",
         unpublished,
-        json!({ "channels": [{"id": "one", "number": "101", "category": "Custom"}] }),
+        json!({ "groups": [{"id": "g1", "name": "Bad", "start_number": 101, "entries": [{"id": "one", "category": "Custom"}]}] }),
     )
     .await;
     assert_eq!(bad_category.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    let second = mutation(&app, "PUT", unpublished, save("114")).await;
+    let second = mutation(&app, "PUT", unpublished, save(114)).await;
     assert_eq!(second.status(), StatusCode::OK);
-    let accepted = mutation(&app, "POST", publish, review(&app, save("114")).await).await;
+    let accepted = mutation(&app, "POST", publish, review(&app, save(114)).await).await;
     assert_eq!(accepted.status(), StatusCode::OK);
     let report: Value = serde_json::from_str(&read_text(accepted).await).unwrap();
     assert_eq!(report["programs"], 1);
@@ -213,6 +255,13 @@ async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishin
     assert_eq!(editor_lineup["channels"][1]["has_logo"], true);
     let advertised = request_json(&tuner, "/lineup.json").await;
     assert_eq!(advertised[1]["GuideNumber"], "114");
+    assert_eq!(advertised[1]["URL"], "http://tuner.example:5004/stream/two");
+    assert_eq!(
+        request(&tuner, "GET", "/images/channels/two")
+            .await
+            .status(),
+        StatusCode::BAD_GATEWAY
+    );
     let guide_response = request(&tuner, "GET", "/guide.xml").await;
     let content_length: usize = guide_response.headers()[header::CONTENT_LENGTH]
         .to_str()
@@ -237,10 +286,10 @@ async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishin
     let editor = request_json(&app, "/api/editor").await;
     assert_eq!(editor["catalog_ready"], true);
     assert_eq!(editor["has_publication"], true);
-    let third = mutation(&app, "PUT", unpublished, save("120")).await;
+    let third = mutation(&app, "PUT", unpublished, save(120)).await;
     assert_eq!(third.status(), StatusCode::OK);
     assert_eq!(request_json(&tuner, "/lineup.json").await, advertised);
-    let republished = mutation(&app, "POST", publish, review(&app, save("120")).await).await;
+    let republished = mutation(&app, "POST", publish, review(&app, save(120)).await).await;
     assert_eq!(republished.status(), StatusCode::OK);
     assert_eq!(
         request(&tuner, "POST", "/lineup.post?scan=start&source=Cable")
@@ -265,15 +314,13 @@ async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishin
     assert_eq!(request_json(&tuner, "/discover.json").await, discover);
     assert_eq!(store.device_id().unwrap(), discover["DeviceID"]);
 
-    let approved = review(&app, save("125")).await;
+    let approved = review(&app, save(125)).await;
     assert_eq!(
         request_json(&app, "/api/editor").await["draft"],
-        save_with_nulls("120")
+        save_with_nulls(120)
     );
     assert_eq!(
-        mutation(&app, "PUT", unpublished, save("130"))
-            .await
-            .status(),
+        mutation(&app, "PUT", unpublished, save(130)).await.status(),
         StatusCode::OK
     );
     assert_eq!(
@@ -282,7 +329,7 @@ async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishin
     );
     assert_eq!(request_json(&tuner, "/lineup.json").await, after);
 
-    let approved = review(&app, save("135")).await;
+    let approved = review(&app, save(135)).await;
     db.execute("UPDATE source_channels SET logo=NULL WHERE id='two'", [])
         .unwrap();
     assert_eq!(
@@ -295,7 +342,7 @@ async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishin
     )
     .unwrap();
 
-    let approved = review(&app, save("135")).await;
+    let approved = review(&app, save(135)).await;
     let manifest = path.join("published/lineup.json");
     let backup = path.join("published/lineup.backup");
     std::fs::rename(&manifest, &backup).unwrap();
@@ -323,7 +370,7 @@ async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishin
         2
     );
 
-    let empty = review(&app, json!({"channels": []})).await;
+    let empty = review(&app, json!({"groups": []})).await;
     assert_eq!(
         mutation(&app, "POST", publish, empty).await.status(),
         StatusCode::OK
@@ -341,10 +388,20 @@ async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishin
     assert!(reopened.open_guide().await.unwrap().is_some());
 }
 
-fn save_with_nulls(number: &str) -> Value {
-    json!({"channels": [
-        {"id":"one", "number":"101", "name":null, "guide_id":null, "category":null},
-        {"id":"two", "number":number, "name":null, "guide_id":"west", "category":"News"}
+fn save_with_nulls(second_start: u32) -> Value {
+    json!({"groups": [
+        {
+            "id": "g-one",
+            "name": "News One",
+            "start_number": 101,
+            "entries": [{"id":"one", "name":null, "guide_id":null, "category":null}]
+        },
+        {
+            "id": "g-two",
+            "name": "News Two",
+            "start_number": second_start,
+            "entries": [{"id":"two", "name":null, "guide_id":"west", "category":"News"}]
+        }
     ]})
 }
 
@@ -356,13 +413,19 @@ async fn review(app: &Router, selection: Value) -> Value {
         Value::Null
     };
     let preview = mutation(app, "POST", "/api/publish-preview", selection.clone()).await;
-    let preview: Vec<Value> = serde_json::from_str(&read_text(preview).await).unwrap();
-    let channels = preview.iter().map(|row| {
-        json!({
-            "id": row["id"], "number": row["number"], "name": row["name"],
-            "category": row["category"], "has_logo": row["has_logo"], "guide_id": row["guide_id"]
+    let mut groups: Vec<Value> = serde_json::from_str(&read_text(preview).await).unwrap();
+    groups.sort_by_key(|group| group["start_number"].as_u64().unwrap());
+    let channels = groups
+        .into_iter()
+        .flat_map(|group| group["entries"].as_array().unwrap().clone())
+        .map(|row| {
+            json!({
+                "id": row["id"], "number": row["number"], "name": row["name"],
+                "category": row["category"], "has_logo": row["has_logo"],
+                "guide_id": row["guide_id"]
+            })
         })
-    }).collect::<Vec<_>>();
+        .collect::<Vec<_>>();
     json!({
         "draft": editor["draft"], "selection": selection,
         "previous": previous, "expected": {"channels": channels}
@@ -383,7 +446,7 @@ async fn maps_unexpected_database_errors_to_internal_server_error() {
         refresh: None,
     };
     let app = server::editor_router(state, &directory.path().join("frontend"));
-    let response = request(&app, "GET", "/api/categories").await;
+    let response = request(&app, "GET", "/api/catalog").await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
 

@@ -265,8 +265,8 @@ fn replace_channels(data_dir: &Path, entries: Vec<Channel>) -> crate::Result<()>
     transaction.execute("DELETE FROM source_channels", [])?;
     {
         let mut insert = transaction.prepare(
-            "INSERT INTO source_channels (id, position, name, group_name, name_key, group_key, tvg_id, logo, stream_url)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO source_channels (id, position, name, group_name, name_key, tvg_id, logo, stream_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO NOTHING",
         )?;
         for (index, entry) in entries.into_iter().enumerate() {
@@ -276,7 +276,6 @@ fn replace_channels(data_dir: &Path, entries: Vec<Channel>) -> crate::Result<()>
                 entry.name,
                 entry.group,
                 normalized(&entry.name),
-                normalized(&entry.group),
                 entry.epg_id,
                 entry.logo,
                 entry.stream_url,

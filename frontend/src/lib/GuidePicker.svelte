@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { debouncedRequest, guideLabels, type UnpublishedChannel, type GuideEntry } from './editor';
+  import { debouncedRequest, guideLabels, type UnpublishedEntry, type GuideEntry } from './editor';
 
   let { channel, onchange, disabled }:
-    { channel: UnpublishedChannel; onchange: (guide: GuideEntry | null) => void; disabled: boolean } = $props();
+    { channel: UnpublishedEntry; onchange: (guide: GuideEntry | null) => void; disabled: boolean } = $props();
 
   let query = $state('');
   let choices = $state<GuideEntry[]>([]);

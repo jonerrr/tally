@@ -29,12 +29,12 @@ pub struct PublishReport {
 pub fn preview(
     data_dir: &Path,
     selection: unpublished::Selection,
-) -> crate::Result<Vec<unpublished::UnpublishedChannel>> {
+) -> crate::Result<Vec<unpublished::UnpublishedGroup>> {
     let mut connection = catalog::open(data_dir)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let channels = unpublished::replace(&transaction, selection)?;
+    let groups = unpublished::replace(&transaction, selection)?;
     transaction.rollback()?;
-    Ok(channels)
+    Ok(groups)
 }
 
 pub(super) fn publish(
@@ -72,27 +72,29 @@ pub(super) fn publish(
 }
 
 fn publication_lineup(
-    channels: Vec<unpublished::UnpublishedChannel>,
+    mut groups: Vec<unpublished::UnpublishedGroup>,
 ) -> crate::Result<PublishedLineup> {
-    if let Some(channel) = channels.iter().find(|channel| !channel.available) {
-        return Err(UserError(format!(
-            "Channel {} is missing from the source catalog",
-            channel.number
-        ))
-        .into());
+    groups.sort_by_key(|group| group.start_number);
+    let mut channels = Vec::new();
+    for group in groups {
+        for entry in group.entries {
+            if !entry.available {
+                return Err(UserError(format!(
+                    "Channel {} ({}) is missing from the source catalog",
+                    entry.number, entry.name
+                ))
+                .into());
+            }
+            channels.push(Channel {
+                id: entry.id,
+                number: entry.number,
+                name: entry.name,
+                category: entry.category,
+                has_logo: entry.has_logo,
+                guide_id: entry.guide_id,
+            });
+        }
     }
-
-    let channels = channels
-        .into_iter()
-        .map(|channel| Channel {
-            id: channel.id,
-            number: channel.number,
-            name: channel.name,
-            category: channel.category,
-            has_logo: channel.has_logo,
-            guide_id: channel.guide_id,
-        })
-        .collect::<Vec<_>>();
     Ok(PublishedLineup { channels })
 }
 

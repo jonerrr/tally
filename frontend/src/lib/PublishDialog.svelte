@@ -20,24 +20,19 @@
 <dialog {@attach syncModal} onclose={onclose} aria-labelledby="publish-dialog-title">
   <div class="dialog-body">
     <header class="dialog-header">
-      <div>
-        <h2 id="publish-dialog-title">Changes for Plex</h2>
-        <p class="muted">
-          +{diff.added.length} added · ~{diff.changed.length} changed · −{diff.removed.length} removed
-        </p>
-      </div>
+      <h2 id="publish-dialog-title">Changes for Plex</h2>
     </header>
 
     <div class="diff-groups">
       {#if diff.added.length}
-        <section>
+        <section class="adding">
           <h3>Adding ({diff.added.length})</h3>
           <ul>
             {#each diff.added as row (row.id)}
               <li>
                 <span class="number">{row.number}</span>
-                <span>{displayName(row)}</span>
-                {#if row.category}<span class="muted">{row.category}</span>{/if}
+                <span class="name">{displayName(row)}</span>
+                {#if row.category}<span class="meta">{row.category}</span>{/if}
               </li>
             {/each}
           </ul>
@@ -45,18 +40,18 @@
       {/if}
 
       {#if diff.changed.length}
-        <section>
+        <section class="changing">
           <h3>Changing ({diff.changed.length})</h3>
           <ul>
             {#each diff.changed as { channel, previous, fields } (channel.id)}
               <li>
                 {const nextName = $derived(displayName(channel))}
-                {const nextNumber = $derived(channel.number.trim())}
+                {const nextNumber = $derived(channel.number)}
                 <span class="number">
                   {previous.number !== nextNumber ? `${previous.number} → ` : ''}{nextNumber}
                 </span>
-                <span>{previous.name !== nextName ? `${previous.name} → ` : ''}{nextName}</span>
-                <span class="muted">{fields.join(', ')}</span>
+                <span class="name">{previous.name !== nextName ? `${previous.name} → ` : ''}{nextName}</span>
+                <span class="meta">{fields.join(', ')}</span>
               </li>
             {/each}
           </ul>
@@ -70,8 +65,8 @@
             {#each diff.removed as row (row.id)}
               <li>
                 <span class="number">{row.number}</span>
-                <span>{row.name}</span>
-                {#if row.category}<span class="muted">{row.category}</span>{/if}
+                <span class="name">{row.name}</span>
+                {#if row.category}<span class="meta">{row.category}</span>{/if}
               </li>
             {/each}
           </ul>
@@ -79,7 +74,7 @@
       {/if}
 
       {#if !diff.hasChanges}
-        <p class="muted">Your lineup matches what is currently live on Plex.</p>
+        <p class="empty muted">Your lineup matches what is currently live on Plex.</p>
       {/if}
     </div>
 
@@ -95,7 +90,7 @@
   dialog {
     margin: auto;
     padding: 0;
-    width: min(36rem, calc(100vw - 2rem));
+    width: min(44rem, calc(100vw - 2rem));
     border: var(--border);
     border-radius: var(--radius-panel);
     background: var(--color-surface);
@@ -107,34 +102,39 @@
   .dialog-body {
     display: flex;
     flex-direction: column;
-    max-height: min(80dvh, 42rem);
+    max-height: min(82dvh, 44rem);
   }
   .dialog-header {
-    padding: var(--space-4);
+    padding: var(--space-3) var(--space-4);
     border-block-end: var(--border);
   }
-  .dialog-header h2 { font-size: 1.15rem; }
-  .dialog-header p { font-size: var(--text-small); margin-block-start: 0.2rem; }
-  .diff-groups {
-    display: grid;
-    grid-auto-rows: max-content;
-    gap: var(--space-3);
-    padding: var(--space-4);
-    overflow-y: auto;
+  .dialog-header h2 {
+    font-size: 1.1rem;
   }
-  section {
-    border: var(--border);
-    border-radius: var(--radius-control);
-    overflow: hidden;
+  .diff-groups {
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+  }
+  section + section {
+    border-block-start: var(--border);
   }
   section h3 {
-    padding: var(--space-2) var(--space-3);
-    font-size: var(--text-small);
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding: 0.4rem var(--space-4);
+    border-block-end: var(--border);
     background: var(--color-page);
+    font-size: 0.78rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--color-muted);
   }
+  section.adding h3 { color: var(--color-live); }
+  section.changing h3 { color: var(--color-accent); }
   section.removed h3 {
     color: var(--color-danger);
-    background: var(--color-danger-bg);
+    background: color-mix(in oklab, var(--color-danger-bg) 60%, var(--color-surface));
   }
   ul {
     margin: 0;
@@ -142,15 +142,43 @@
     list-style: none;
   }
   li {
-    display: flex;
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: baseline;
-    gap: var(--space-2) var(--space-3);
-    padding: var(--space-2) var(--space-3);
+    gap: var(--space-3);
+    padding: 0.45rem var(--space-4);
+    font-size: var(--text-small);
+    line-height: 1.35;
+  }
+  li + li {
     border-block-start: var(--border);
+  }
+  .number {
+    min-width: 2.5rem;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    color: var(--color-accent);
+  }
+  section.removed .number,
+  section.removed .name {
+    color: var(--color-muted);
+    text-decoration: line-through;
+  }
+  .name {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .meta {
+    white-space: nowrap;
+    font-size: 0.78rem;
+    color: var(--color-muted);
+    text-align: end;
+  }
+  .empty {
+    padding: var(--space-4);
     font-size: var(--text-small);
   }
-  .number { font-family: var(--font-mono); color: var(--color-accent); }
   .dialog-actions {
     display: flex;
     justify-content: end;
