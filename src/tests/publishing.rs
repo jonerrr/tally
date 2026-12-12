@@ -2,8 +2,14 @@ use super::*;
 
 fn publish_saved(data_dir: &Path) -> crate::Result<(Publication, PublishReport)> {
     let db = catalog::open_read_only(data_dir)?;
-    let lineup = publication_lineup(unpublished::load(&db)?)?;
-    persist_publication(data_dir, lineup, open_source_guide(&db, data_dir)?)
+    let lineup = publication_lineup(&unpublished::load(&db)?)?;
+    persist_publication(
+        data_dir,
+        lineup,
+        open_source_guide(&db, data_dir)?,
+        None,
+        false,
+    )
 }
 
 #[test]
@@ -26,8 +32,8 @@ fn copies_only_selected_programs_and_keeps_metadata() {
     )]
     .into();
     let mut output = Vec::new();
-    let result = copy_programs(&input[..], &mut output, &selected).unwrap();
-    assert_eq!(result.covered, HashSet::from(["201", "402"]));
+    let result = copy_programs(&input[..], &mut output, &selected, &mut []).unwrap();
+    assert_eq!(result.covered, HashSet::from(["201".into(), "402".into()]));
     assert_eq!(result.total, 2);
     let output = String::from_utf8(output).unwrap();
     assert!(output.contains("channel=\"201\""));
@@ -111,7 +117,9 @@ fn injects_plex_category_only_when_missing_and_preserves_on_refresh() {
         b"<tv><programme channel=\"s1\"><title>Updated Game</title></programme></tv>",
     )
     .unwrap();
-    assert_eq!(refresh_published_guide(path, &lineup).unwrap(), Some(2));
+    let (lineup, total) = refresh_published_guide(path, &lineup).unwrap().unwrap();
+    assert_eq!(total, 2);
+    let programs_path = lineup.programs_path(path);
     let refreshed = fs::read_to_string(&programs_path).unwrap();
     assert!(refreshed.contains(
         "<title>Updated Game</title><category lang=\"en\">Sports</category></programme>"
@@ -217,8 +225,7 @@ fn refresh_uses_published_guide_ids_and_replaces_only_the_listings() {
     assert_eq!(lineup.lineup.channels[0].number, "401");
     assert_eq!(lineup.lineup.channels[1].number, "402");
     let lineup_path = path.join("published/lineup.json");
-    let programs_path = lineup.programs_path(path);
-    let saved_manifest = fs::read_to_string(&lineup_path).unwrap();
+    let saved_lineup = lineup.lineup.clone();
 
     // Editing the unpublished draft must not affect guide refresh for the published lineup.
     crate::lineup::unpublished::save(
@@ -229,13 +236,17 @@ fn refresh_uses_published_guide_ids_and_replaces_only_the_listings() {
     .unwrap();
     fs::write(&archive, b"<tv><programme channel='east'><title>Today</title></programme><programme channel='west'><title>West feed</title></programme></tv>").unwrap();
 
-    assert_eq!(refresh_published_guide(path, &lineup).unwrap(), Some(2));
+    let (lineup, total) = refresh_published_guide(path, &lineup).unwrap().unwrap();
+    assert_eq!(total, 2);
+    let programs_path = lineup.programs_path(path);
     let updated = fs::read_to_string(&programs_path).unwrap();
     assert!(!updated.contains("<title>Yesterday</title>"));
     assert!(updated.contains("channel=\"401\"><title>Today</title>"));
     assert!(updated.contains("channel=\"402\"><title>Local news</title>"));
     assert!(!updated.contains("West feed"));
-    assert_eq!(fs::read_to_string(&lineup_path).unwrap(), saved_manifest);
+    let manifest: Publication = serde_json::from_reader(File::open(lineup_path).unwrap()).unwrap();
+    assert_eq!(manifest.lineup, saved_lineup);
+    assert_eq!(manifest.programs_path(path), programs_path);
 
     fs::write(
         archive,
@@ -244,4 +255,354 @@ fn refresh_uses_published_guide_ids_and_replaces_only_the_listings() {
     .unwrap();
     assert!(refresh_published_guide(path, &lineup).is_err());
     assert_eq!(fs::read_to_string(&programs_path).unwrap(), updated);
+}
+
+#[test]
+fn pools_share_slots_filter_xmltv_and_route_only_during_scheduled_events() {
+    let (data, db, archive) = event_fixture(
+        r#"<tv>
+        <programme channel="two" start="20990101100000 +0000" stop="20990101110000 +0000"><title>Overflow</title></programme>
+        <programme channel="two" start="20990101110000 +0000" stop="20990101120000 +0000"><title>Next</title></programme>
+        <programme channel="one" start="20990101050000 -0500" stop="20990101060000 -0500"><title>A &amp; B</title><desc>Final</desc></programme>
+        <programme channel="one" start="20990101040000" stop="20990101050000"><title> IDLE </title></programme>
+        <programme channel="one" start="20990101050000" stop="20990101060000"><title>Live in 2 hours</title></programme>
+        <programme channel="one" start="20000101040000" stop="20000101050000"><title>Old</title></programme>
+        <programme channel="one" start="20990101040000"><title>Incomplete</title></programme>
+    </tv>"#,
+    );
+    let path = data.path();
+    let selection = || {
+        serde_json::from_str(
+            r#"{"groups":[{"id":"g","name":"Events","start_number":900,
+        "pool":{"slots":1,"exclusions":"^idle$\n^live in \\d+ hours$"},
+        "entries":[{"id":"a","category":"Sports"},{"id":"b"},{"id":"c"}]},
+        {"id":"next","name":"Regular","start_number":901}]}"#,
+        )
+        .unwrap()
+    };
+    let schedules = preview(path, selection(), None).unwrap().schedules;
+    assert_eq!(schedules["g"].len(), 3);
+    assert_eq!(schedules["g"][0].title, "A & B");
+    assert!(schedules["g"][1].number.is_none());
+    assert!(unpublished::load(&db).unwrap().is_empty());
+    unpublished::save(path, selection()).unwrap();
+    assert_eq!(unpublished::current_selection(&db).unwrap(), selection());
+    let (published, report) = publish_saved(path).unwrap();
+    assert_eq!((report.channels, report.programs), (1, 2));
+    let xml = fs::read_to_string(published.programs_path(path)).unwrap();
+    assert_eq!(xml.matches("channel=\"900\"").count(), 2);
+    assert!(xml.contains("<desc>Final</desc><category lang=\"en\">Sports</category>"));
+    assert!(!xml.contains("Overflow"));
+    let channel = &published.lineup.channels[0];
+    assert_eq!(channel.name, "Events 1");
+    let first = &published.schedule["900"][0];
+    assert_eq!(published.source_at(channel, first.start - 1), None);
+    assert_eq!(published.source_at(channel, first.start), Some("a"));
+    assert_eq!(published.source_at(channel, first.stop), Some("b"));
+    assert_eq!(
+        published.source_at(channel, published.schedule["900"][1].stop),
+        None
+    );
+
+    fs::write(&archive,"<tv><programme channel='one' start='20990101050000' stop='20990101060000'><title>Idle</title></programme></tv>").unwrap();
+    let (idle, total) = refresh_published_guide(path, &published).unwrap().unwrap();
+    assert_eq!(total, 0);
+    assert_eq!(idle.lineup, published.lineup);
+    assert!(idle.schedule.is_empty());
+    assert_eq!(idle.source_at(channel, first.start), None);
+    assert!(fs::read(idle.programs_path(path)).unwrap().is_empty());
+}
+
+#[test]
+fn refresh_preserves_a_game_on_the_second_slot_when_the_first_slot_clears() {
+    let pool = Pool {
+        id: "sports".into(),
+        start_number: 900,
+        settings: events::PoolSettings {
+            slots: 2,
+            exclusions: String::new(),
+        },
+        sources: vec![Source {
+            id: "game".into(),
+            guide_id: Some("one".into()),
+            category: None,
+        }],
+    };
+    let event = Candidate {
+        priority: 0,
+        payload: (),
+        listing: Listing {
+            source: "game".into(),
+            title: "Game".into(),
+            start: 0,
+            stop: 3600,
+            number: None,
+            source_conflict: false,
+        },
+    };
+    let events = events::schedule(&pool, vec![event], &HashMap::from([(("game", 0), 1)]));
+    assert_eq!(events[0].listing.number.as_deref(), Some("901"));
+}
+
+fn event_fixture(xml: &str) -> (tempfile::TempDir, Connection, std::path::PathBuf) {
+    let data = tempfile::tempdir().unwrap();
+    let db = catalog::init(data.path()).unwrap();
+    let revision = Uuid::new_v4();
+    db.execute(
+        "INSERT INTO state (id,catalog_imported,guide_revision) VALUES(1,1,?1)",
+        [revision.to_string()],
+    )
+    .unwrap();
+    db.execute_batch(
+        "INSERT INTO source_channels VALUES
+        ('a',1,'A','Group','a','one',NULL,'http://example/a'),
+        ('b',2,'B','Group','b','two',NULL,'http://example/b'),
+        ('c',3,'C','Group','c','one',NULL,'http://example/c');
+        INSERT INTO guide_channels VALUES ('one','A','a','one'),('two','B','b','two');",
+    )
+    .unwrap();
+    fs::create_dir(data.path().join("guides")).unwrap();
+    let archive = data.path().join(format!("guides/{revision}.xmltv"));
+    fs::write(&archive, xml).unwrap();
+    (data, db, archive)
+}
+
+#[test]
+fn preview_and_publish_keep_the_refreshed_slot_and_reject_a_changed_guide() {
+    use super::super::published::LineupSnapshot;
+    use std::sync::Arc;
+    let ongoing = "<programme channel='two' start='202001010100' stop='209901010300'><title>B</title></programme>";
+    let (data, db, archive) = event_fixture(&format!(
+        "<tv><programme channel='one' start='202001010000' stop='209901010200'><title>A</title></programme>{ongoing}</tv>"
+    ));
+    let path = data.path();
+    let selection = |start, name: &str| {
+        serde_json::from_value(serde_json::json!({"groups":[
+        {"id":"other","name":name,"start_number":10,"entries":[{"id":"c","name":name}]},
+        {"id":"g","name":"Pool","start_number":start,"pool":{"slots":2,"exclusions":""},"entries":[{"id":"a"},{"id":"b"}]}
+    ]})).unwrap()
+    };
+    unpublished::save(path, selection(900, "Other")).unwrap();
+    let (first, _) = publish_saved(path).unwrap();
+    let id = first.lineup.channels[2].id.clone();
+    assert_eq!(first.schedule["901"][0].source, "b");
+    fs::write(archive, format!("<tv>{ongoing}</tv>")).unwrap();
+    let (refreshed, total) = refresh_published_guide(path, &first).unwrap().unwrap();
+    // The ordinary channel retains its guide even though 'one' is missing.
+    assert_eq!(total, 2);
+    assert_eq!(refreshed.schedule["901"][0].source, "b");
+    let mut previous = Arc::new(refreshed);
+    for start in [900, 950] {
+        let reviewed = preview(
+            path,
+            selection(start, "Renamed"),
+            Some(LineupSnapshot(previous.clone())),
+        )
+        .unwrap();
+        let number = (start + 1).to_string();
+        assert_eq!(reviewed.schedules["g"][0].number.as_ref(), Some(&number));
+        assert_eq!(reviewed.lineup.channels[2].id, id);
+        let request = PublishRequest {
+            previous: Some(previous.lineup.clone()),
+            expected: reviewed.lineup,
+            guide_revision: reviewed.guide_revision,
+            draft: unpublished::current_selection(&db).unwrap(),
+            selection: selection(start, "Renamed"),
+        };
+        let (next, _) = publish(path, Some(&previous), request).unwrap();
+        assert_eq!(next.schedule[&number][0].source, "b");
+        previous = Arc::new(next);
+    }
+    let reviewed = preview(
+        path,
+        selection(970, "Changed"),
+        Some(LineupSnapshot(previous.clone())),
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE state SET guide_revision=?1",
+        [Uuid::new_v4().to_string()],
+    )
+    .unwrap();
+    let request = PublishRequest {
+        previous: Some(previous.lineup.clone()),
+        expected: reviewed.lineup,
+        guide_revision: reviewed.guide_revision,
+        draft: unpublished::current_selection(&db).unwrap(),
+        selection: selection(970, "Changed"),
+    };
+    assert!(
+        publish(path, Some(&previous), request)
+            .err()
+            .unwrap()
+            .is::<PublishConflict>()
+    );
+    assert_eq!(
+        unpublished::current_selection(&db).unwrap(),
+        selection(950, "Renamed")
+    );
+}
+
+#[test]
+fn shared_guides_deduplicate_per_pool_and_distinguish_source_conflicts() {
+    let game = "<programme channel='one' start='209901010100' stop='209901010300'><title>Game</title></programme>";
+    let (data,_,_)=event_fixture(&format!("<tv>{game}{game}
+        <programme channel='one' start='209901010200' stop='209901010400'><title>Overlap</title></programme>
+        <programme channel='one' start='209901010300' stop='209901010500'><title>Next</title></programme></tv>"));
+    let selection = || {
+        serde_json::from_value(serde_json::json!({"groups":[
+        {"id":"g","name":"Pool","start_number":900,"pool":{"slots":2,"exclusions":""},"entries":[{"id":"a"}]},
+        {"id":"h","name":"Other","start_number":910,"pool":{"slots":1,"exclusions":""},"entries":[{"id":"c"}]}
+    ]})).unwrap()
+    };
+    let schedules = preview(data.path(), selection(), None).unwrap().schedules;
+    for id in ["g", "h"] {
+        let schedule = &schedules[id];
+        assert_eq!(schedule.len(), 3);
+        assert!(schedule[1].source_conflict);
+        assert!(schedule[1].number.is_none());
+        assert_eq!(schedule[2].number, schedule[0].number);
+    }
+    unpublished::save(data.path(), selection()).unwrap();
+    let (published, report) = publish_saved(data.path()).unwrap();
+    assert_eq!(report.programs, 4);
+    assert_eq!(published.schedule["900"][0].source, "a");
+    assert_eq!(published.schedule["910"][0].source, "c");
+}
+
+#[test]
+fn title_counts_merge_case_escape_literals_and_limit_suggestions() {
+    let mut xml = String::from("<tv>");
+    for title in ["Game (HD)+", "GAME (hd)+"]
+        .into_iter()
+        .map(String::from)
+        .chain((0..1000).map(|i| format!("Game {i}")))
+    {
+        xml.push_str(&format!("<programme channel='one' start='209901010100' stop='209901010200'><title>{title}</title></programme>"));
+    }
+    xml.push_str("</tv>");
+    let (data, _, _) = event_fixture(&xml);
+    let report = pool_titles(
+        data.path(),
+        TitleQuery {
+            guide_ids: vec!["one".into(), "one".into()],
+            titles: vec![],
+            exclusions: "^game\n\nHD".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(report.suggestions.len(), 12);
+    assert_eq!(report.counts, Some(vec![1002, 2]));
+    let first = &report.suggestions[0];
+    assert_eq!(first.count, 2);
+    assert_eq!(first.matches, [0, 1]);
+    let literal = events::PoolSettings {
+        slots: 1,
+        exclusions: first.pattern.clone(),
+    }
+    .filter()
+    .unwrap();
+    assert!(literal.is_match("GAME (HD)+"));
+    assert!(!literal.is_match("Game HD"));
+}
+
+#[test]
+fn empty_first_pool_publishes_idle_slots() {
+    let (data, _, _) = event_fixture("<tv/>");
+    let selection = || {
+        serde_json::from_str(r#"{"groups":[{"id":"empty","name":"Pool","start_number":900,"pool":{"slots":1,"exclusions":""}}]}"#).unwrap()
+    };
+    let reviewed = preview(data.path(), selection(), None).unwrap();
+    let (published, report) = publish(
+        data.path(),
+        None,
+        PublishRequest {
+            previous: None,
+            expected: reviewed.lineup,
+            guide_revision: reviewed.guide_revision,
+            draft: unpublished::Selection { groups: vec![] },
+            selection: selection(),
+        },
+    )
+    .unwrap();
+    assert_eq!(report.channels, 1);
+    assert!(published.schedule.is_empty());
+}
+
+#[test]
+fn same_start_tie_keeps_existing_slot_when_capacity_allows_and_respects_priority_when_full() {
+    let make_pool = |slots| Pool {
+        id: "sports".into(),
+        start_number: 900,
+        settings: events::PoolSettings {
+            slots,
+            exclusions: String::new(),
+        },
+        sources: ["new", "live"]
+            .into_iter()
+            .map(|id| Source {
+                id: id.into(),
+                guide_id: None,
+                category: None,
+            })
+            .collect(),
+    };
+    let make_candidates = || {
+        vec![
+            Candidate {
+                priority: 0,
+                payload: (),
+                listing: Listing {
+                    source: "new".into(),
+                    title: "New".into(),
+                    start: 100,
+                    stop: 200,
+                    number: None,
+                    source_conflict: false,
+                },
+            },
+            Candidate {
+                priority: 1,
+                payload: (),
+                listing: Listing {
+                    source: "live".into(),
+                    title: "Live".into(),
+                    start: 100,
+                    stop: 200,
+                    number: None,
+                    source_conflict: false,
+                },
+            },
+        ]
+    };
+    let previous = HashMap::from([(("live", 100), 0)]);
+
+    let two_slots = events::schedule(&make_pool(2), make_candidates(), &previous);
+    assert_eq!(two_slots[0].listing.number.as_deref(), Some("901"));
+    assert_eq!(two_slots[1].listing.number.as_deref(), Some("900"));
+
+    let one_slot = events::schedule(&make_pool(1), make_candidates(), &previous);
+    assert_eq!(one_slot[0].listing.number.as_deref(), Some("900"));
+    assert_eq!(one_slot[1].listing.number, None);
+}
+
+#[test]
+fn timestamp_accepts_compact_utc_and_colon_offsets() {
+    assert_eq!(
+        timestamp("20990101100000+0000"),
+        timestamp("20990101100000 +0000")
+    );
+    assert_eq!(
+        timestamp("20990101100000Z"),
+        timestamp("20990101100000 +0000")
+    );
+    assert_eq!(
+        timestamp("20990101100000 UTC"),
+        timestamp("20990101100000 +0000")
+    );
+    assert_eq!(
+        timestamp("20990101100000 -05:00"),
+        timestamp("20990101100000 -0500")
+    );
+    assert_eq!(timestamp("20990101100000 bogus"), None);
 }

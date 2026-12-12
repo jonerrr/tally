@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import BatchInspector from './BatchInspector.svelte';
   import EntryInspector from './EntryInspector.svelte';
@@ -19,6 +19,9 @@
     displayName,
     entryNumber,
     groupRangeLabel,
+    groupSize,
+    sourceWarnings,
+    sourceWarningDetail,
     hideBrokenIcon,
     logoUrl,
     normalizeSearch,
@@ -62,7 +65,7 @@
     oncreategroup: () => string | void;
     oneditgroup: (
       groupId: string,
-      changes: Partial<Pick<UnpublishedGroup, 'name' | 'start_number'>>
+      changes: Partial<Pick<UnpublishedGroup, 'name' | 'start_number' | 'pool'>>
     ) => void;
     onsortgroups: () => void;
     onresolveoverlaps: () => void;
@@ -82,7 +85,7 @@
   let viewportEl = $state<HTMLDivElement>();
   let drag = $state<DragState | null>(null);
   let drop = $state<DropPreview | null>(null);
-  let focusNameTick = $state(0);
+  let focusGroupId = $state<string>();
   let autoScrollFrame = 0;
 
   const checked = new SvelteSet<string>();
@@ -92,7 +95,11 @@
   const filtering = $derived(normalizedQuery.length > 0);
   const canDrag = $derived(!disabled && !filtering);
 
-  const totalEntries = $derived(groups.reduce((sum, group) => sum + group.entries.length, 0));
+  const totalChannels = $derived(groups.reduce((sum, group) => sum + groupSize(group), 0));
+  const warnings = $derived(new Map(groups.flatMap((group) => group.pool ? [...sourceWarnings(group)] : [])));
+  const groupWarningCounts = $derived(
+    new Map(groups.filter((group) => group.pool).map((group) => [group.id, sourceWarnings(group).size]))
+  );
   const allCollapsed = $derived(
     groups.length > 1 && groups.every((group) => collapsedGroups.has(group.id))
   );
@@ -124,7 +131,9 @@
     const groupRanges: GroupRange[] = [];
 
     groups.forEach((group, groupIndex) => {
-      const groupMatches = !filtering || normalizeSearch(group.name).includes(normalizedQuery);
+      const groupMatches =
+        !filtering ||
+        normalizeSearch(`${group.name} ${groupRangeLabel(group)}`).includes(normalizedQuery);
       const matchedEntries = group.entries
         .map((entry, entryIndex) => ({
           entry,
@@ -438,8 +447,9 @@
   async function handleCreateGroup() {
     const createdId = oncreategroup();
     if (typeof createdId === 'string') {
-      focusNameTick += 1;
+      focusGroupId = createdId;
       await scrollToTarget({ kind: 'group', id: createdId });
+      focusGroupId = undefined;
     }
   }
 
@@ -573,7 +583,7 @@
     }
   }
 
-  $effect(() => () => stopAutoScroll());
+  onDestroy(stopAutoScroll);
 
   function rowStatus(row: UnpublishedEntry): 'live' | 'new' | 'edited' {
     if (!published) return 'new';
@@ -638,7 +648,7 @@
     </div>
     <div class="heading-actions">
       <span class="count">
-        {removed.length ? `${totalEntries} channels · ${removed.length} removing` : `${totalEntries} channels`}
+        {totalChannels} {totalChannels === 1 ? 'channel' : 'channels'}{removed.length ? ` · ${removed.length} removing` : ''}
       </span>
       {#if groups.length > 1 && !filtering}
         <button class="editor-button small" type="button" {disabled} onclick={toggleAllCollapsed}>
@@ -752,8 +762,12 @@
                       {#if item.overlapping}
                         <span class="badge overlap">Overlap</span>
                       {/if}
+                      {#if item.collapsed && (groupWarningCounts.get(item.group.id) ?? 0) > 0}
+                        {const count = $derived(groupWarningCounts.get(item.group.id) ?? 0)}
+                        <span class="badge warning">{count} {count === 1 ? 'warning' : 'warnings'}</span>
+                      {/if}
                       <span class="range-pill">{groupRangeLabel(item.group)}</span>
-                      <span class="group-count">{item.group.entries.length}</span>
+                      <span class="group-count">{item.group.pool ? `Pool · ${item.group.entries.length} ${item.group.entries.length === 1 ? 'source' : 'sources'}` : item.group.entries.length}</span>
                     </span>
                   </button>
                 </div>
@@ -763,7 +777,7 @@
                   role="listitem"
                   class={['empty-group-row', { dragging: draggingRow, 'drop-target': isDropTarget }]}
                 >
-                  <span>Drop channels here or add from the catalog</span>
+                  <span>{item.group.pool ? 'Drop event sources here or add from the catalog' : 'Drop channels here or add from the catalog'}</span>
                 </div>
               {:else if item.kind === 'entry'}
                 {const isChecked = $derived(checked.has(item.entry.id))}
@@ -799,7 +813,7 @@
                     aria-pressed={isSelected}
                     onclick={(event) => handleDraftRowClick(item.entry.id, event)}
                   >
-                    <span class="number">{item.number}</span>
+                    <span class="number" title={item.group.pool ? 'Source priority' : 'Channel number'}>{item.number}</span>
                     {#if item.entry.has_logo}
                       <img
                         class="channel-icon"
@@ -817,6 +831,10 @@
                     </span>
                     {#if !item.entry.available}
                       <span class="badge missing">Missing</span>
+                    {:else if item.group.pool}
+                      {#if warnings.has(item.entry.id)}
+                        <span class="badge warning">{warnings.get(item.entry.id)}</span>
+                      {/if}
                     {:else if status === 'live'}
                       <span class="live-dot" title="Live on Plex" aria-label="Live on Plex"></span>
                     {:else if status === 'new'}
@@ -901,24 +919,26 @@
           />
         {:else if activeGroupContext}
           {const activeGroup = $derived(activeGroupContext.group)}
-          <GroupInspector
-            group={activeGroup}
-            groupIndex={activeGroupContext.groupIndex}
-            groupCount={groups.length}
-            conflictMessage={groupConflictMessages.get(activeGroup.id) ?? null}
-            hasOverlaps={overlappingIds.size > 0}
-            {focusNameTick}
-            {disabled}
-            {oneditgroup}
-            onsortgroups={() => {
-              onsortgroups();
-              void scrollToTarget({ kind: 'group', id: activeGroup.id });
-            }}
-            {onmovegroup}
-            onselectentries={selectGroupEntries}
-            {ondeletegroup}
-            {onresolveoverlaps}
-          />
+          {#key activeGroup.id}
+            <GroupInspector
+              group={activeGroup}
+              groupIndex={activeGroupContext.groupIndex}
+              groupCount={groups.length}
+              conflictMessage={groupConflictMessages.get(activeGroup.id) ?? null}
+              hasOverlaps={overlappingIds.size > 0}
+              focusName={focusGroupId === activeGroup.id}
+              {disabled}
+              {oneditgroup}
+              onsortgroups={() => {
+                onsortgroups();
+                void scrollToTarget({ kind: 'group', id: activeGroup.id });
+              }}
+              {onmovegroup}
+              onselectentries={selectGroupEntries}
+              {ondeletegroup}
+              {onresolveoverlaps}
+            />
+          {/key}
         {:else if activeEntryContext}
           {const activeEntry = $derived(activeEntryContext.entry)}
           {const activeGroup = $derived(activeEntryContext.group)}
@@ -929,6 +949,7 @@
             {groups}
             status={rowStatus(activeEntry)}
             statusSummary={statusSummary(activeEntry)}
+            poolWarning={sourceWarningDetail(activeGroup, activeEntry.id)}
             {disabled}
             onmovetogroup={(targetGroupId) => {
               const dest = groups.find((group) => group.id === targetGroupId);
@@ -1250,6 +1271,10 @@
   .badge.missing {
     background: var(--color-danger-bg);
     color: var(--color-danger);
+  }
+  .badge.warning {
+    background: var(--color-notice-bg);
+    color: var(--color-notice);
   }
   .removed-header-row {
     display: flex;

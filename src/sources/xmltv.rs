@@ -185,7 +185,7 @@ fn element_text<R: BufRead>(
     }
 }
 
-fn attribute(
+pub(crate) fn attribute(
     version: XmlVersion,
     element: &BytesStart<'_>,
     key: &str,
@@ -202,4 +202,128 @@ fn attribute(
         })
         .transpose()
         .map(|value| value.filter(|value| !value.is_empty()))
+}
+
+/// Stream selected programme bodies once. Return whether the guide contained any programmes.
+pub(crate) fn programmes(
+    input: impl BufRead,
+    selected: impl Fn(&str) -> bool,
+    mut visit: impl FnMut(&str, &BytesStart<'_>, &str, XmlVersion) -> crate::Result<()>,
+) -> crate::Result<bool> {
+    let mut reader = stream_reader(input)?;
+    let mut event_buffer = Vec::new();
+    let mut program_buffer = Vec::new();
+    let mut depth = 0_usize;
+    let mut saw_tv = false;
+    let mut version = XmlVersion::Implicit1_0;
+    let mut saw_program = false;
+
+    loop {
+        event_buffer.clear();
+        let event = reader
+            .read_event_into(&mut event_buffer)
+            .map_err(|_| "Malformed XMLTV archive")?;
+        match event {
+            Event::Decl(declaration) => {
+                version = declaration
+                    .xml_version()
+                    .map_err(|_| "Invalid XMLTV version")?
+            }
+            Event::Start(start) if depth == 0 => {
+                if saw_tv || start.local_name().as_ref() != "tv" {
+                    return Err("Expected an XMLTV archive with a single tv root".into());
+                }
+                saw_tv = true;
+                depth = 1;
+            }
+            Event::Empty(start) if depth == 0 => {
+                if saw_tv || start.local_name().as_ref() != "tv" {
+                    return Err("Expected an XMLTV archive with a single tv root".into());
+                }
+                saw_tv = true;
+            }
+            Event::Start(start) if depth == 1 && start.local_name().as_ref() == "programme" => {
+                saw_program = true;
+                let channel = start
+                    .try_get_attribute("channel")
+                    .map_err(|_| "Invalid XMLTV program channel")?;
+                if let Some(channel) = channel {
+                    let guide_id = channel
+                        .normalized_value(version)
+                        .map_err(|_| "Invalid XMLTV program channel")?;
+                    if selected(guide_id.as_ref()) {
+                        let mut shared_start = BytesStart::new("programme");
+                        for attribute in start.attributes() {
+                            let attribute =
+                                attribute.map_err(|_| "Invalid XMLTV program attribute")?;
+                            let name = attribute.key.as_ref();
+                            if name != "channel" {
+                                let value = attribute
+                                    .normalized_value(version)
+                                    .map_err(|_| "Invalid XMLTV program attribute value")?;
+                                shared_start.push_attribute((name, value.as_ref()));
+                            }
+                        }
+                        program_buffer.clear();
+                        let content = reader
+                            .read_text_into(start.name(), &mut program_buffer)
+                            .map_err(|_| "Malformed XMLTV program")?;
+                        visit(guide_id.as_ref(), &shared_start, &content, version)?;
+                        continue;
+                    }
+                }
+                program_buffer.clear();
+                reader
+                    .read_to_end_into(start.name(), &mut program_buffer)
+                    .map_err(|_| "Malformed XMLTV program")?;
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.checked_sub(1).ok_or("Malformed XMLTV archive")?,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if !saw_tv || depth != 0 {
+        return Err("Incomplete XMLTV archive".into());
+    }
+    Ok(saw_program)
+}
+
+pub(crate) fn match_element(
+    content: &str,
+    version: XmlVersion,
+    name: &str,
+    mut matches: impl FnMut(&str) -> bool,
+) -> bool {
+    let mut reader = Reader::from_str(content);
+    let mut depth = 0_usize;
+    let mut inside = false;
+    let mut text = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element)) => {
+                if depth == 0 && element.local_name().as_ref() == name {
+                    inside = true;
+                    text.clear();
+                }
+                depth += 1;
+            }
+            Ok(Event::Text(value)) if inside => text.push_str(&value.xml_content(version)),
+            Ok(Event::CData(value)) if inside => text.push_str(&value.xml_content(version)),
+            Ok(Event::GeneralRef(reference)) if inside => {
+                let _ = push_lenient_ref(&mut text, &reference);
+            }
+            Ok(Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && inside {
+                    if matches(text.trim()) {
+                        return true;
+                    }
+                    inside = false;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => return false,
+            _ => {}
+        }
+    }
 }

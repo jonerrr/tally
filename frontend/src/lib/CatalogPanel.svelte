@@ -5,6 +5,7 @@
   import VirtualList from './VirtualList.svelte';
   import { applyRange, type SelectionAnchor } from './selection';
   import {
+    groupRangeLabel,
     hideBrokenIcon,
     logoUrl,
     normalizeSearch,
@@ -200,7 +201,7 @@
           >
             {#each groups as group (group.id)}
               <option value={group.id}>
-                {group.name || 'Untitled group'} (starts at {group.start_number})
+                {group.name || 'Untitled group'} ({group.pool ? `Pool · ${groupRangeLabel(group)}` : `starts at ${group.start_number}`})
               </option>
             {/each}
           </select>

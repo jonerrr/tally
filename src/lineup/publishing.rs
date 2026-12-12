@@ -1,10 +1,11 @@
+use super::events::{self, Candidate, Listing, Pool, ScheduledSlot, Source};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::{Reader, Writer, XmlVersion, escape::escape};
+use quick_xml::{Writer, XmlVersion, escape::escape};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use tempfile::NamedTempFile;
@@ -26,27 +27,56 @@ pub struct PublishReport {
     pub programs: usize,
 }
 
+#[derive(Serialize)]
+pub struct Preview {
+    pub groups: Vec<unpublished::UnpublishedGroup>,
+    pub lineup: PublishedLineup,
+    pub guide_revision: Option<String>,
+    pub schedules: HashMap<String, Vec<Listing>>,
+}
+
 pub fn preview(
     data_dir: &Path,
     selection: unpublished::Selection,
-) -> crate::Result<Vec<unpublished::UnpublishedGroup>> {
+    previous: Option<super::published::LineupSnapshot>,
+) -> crate::Result<Preview> {
     let mut connection = catalog::open(data_dir)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let groups = unpublished::replace(&transaction, selection)?;
+    let lineup = publication_lineup(&groups)?;
+    let guide_revision = guide_revision(&transaction)?;
+    let upstream = if lineup.pools.is_empty() {
+        None
+    } else {
+        open_source_guide(&transaction, data_dir)?
+    };
     transaction.rollback()?;
-    Ok(groups)
+    let schedules = if let Some(file) = upstream {
+        preview_pool_schedules(&lineup.pools, file, previous.as_ref().map(|p| p.0.as_ref()))?
+    } else {
+        HashMap::new()
+    };
+    Ok(Preview {
+        groups,
+        lineup,
+        guide_revision,
+        schedules,
+    })
 }
 
 pub(super) fn publish(
     data_dir: &Path,
-    previous: Option<&PublishedLineup>,
+    previous: Option<&Publication>,
     request: PublishRequest,
 ) -> crate::Result<(Publication, PublishReport)> {
-    if request.previous.as_ref() != previous {
+    if request.previous.as_ref() != previous.map(|p| &p.lineup) {
         return Err(PublishConflict.into());
     }
     let mut connection = catalog::open(data_dir)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if guide_revision(&transaction)? != request.guide_revision {
+        return Err(PublishConflict.into());
+    }
     let saved = unpublished::current_selection(&transaction)?;
     let channels = if saved == request.selection {
         unpublished::load(&transaction)?
@@ -55,7 +85,7 @@ pub(super) fn publish(
     } else {
         return Err(PublishConflict.into());
     };
-    let lineup = publication_lineup(channels)?;
+    let lineup = publication_lineup(&channels)?;
     if lineup != request.expected {
         return Err(PublishConflict.into());
     }
@@ -68,16 +98,32 @@ pub(super) fn publish(
         open_source_guide(&transaction, data_dir)?
     };
     transaction.commit()?;
-    persist_publication(data_dir, lineup, upstream)
+    persist_publication(data_dir, lineup, upstream, previous, false)
 }
 
-fn publication_lineup(
-    mut groups: Vec<unpublished::UnpublishedGroup>,
-) -> crate::Result<PublishedLineup> {
-    groups.sort_by_key(|group| group.start_number);
+fn event_pool(group: &unpublished::UnpublishedGroup) -> Option<Pool> {
+    Some(Pool {
+        id: group.id.clone(),
+        start_number: group.start_number,
+        settings: group.pool.clone()?,
+        sources: group
+            .entries
+            .iter()
+            .map(|entry| Source {
+                id: entry.id.clone(),
+                guide_id: entry.guide_id.clone(),
+                category: entry.category.clone(),
+            })
+            .collect(),
+    })
+}
+
+fn publication_lineup(groups: &[unpublished::UnpublishedGroup]) -> crate::Result<PublishedLineup> {
+    // The draft query returns groups ordered by starting number.
     let mut channels = Vec::new();
+    let mut pools = Vec::new();
     for group in groups {
-        for entry in group.entries {
+        for entry in &group.entries {
             if !entry.available {
                 return Err(UserError(format!(
                     "Channel {} ({}) is missing from the source catalog",
@@ -85,27 +131,49 @@ fn publication_lineup(
                 ))
                 .into());
             }
+        }
+        if let Some(pool) = event_pool(group) {
+            let identity = blake3::hash(group.id.as_bytes());
+            for index in 0..pool.settings.slots {
+                channels.push(Channel {
+                    pool_id: Some(group.id.clone()),
+                    id: format!("pool-{identity}-{index}"),
+                    number: (group.start_number + index).to_string(),
+                    name: format!("{} {}", group.name, index + 1),
+                    category: None,
+                    has_logo: false,
+                    guide_id: None,
+                });
+            }
+            pools.push(pool);
+            continue;
+        }
+        for entry in &group.entries {
             channels.push(Channel {
-                id: entry.id,
-                number: entry.number,
-                name: entry.name,
-                category: entry.category,
+                pool_id: None,
+                id: entry.id.clone(),
+                number: entry.number.clone(),
+                name: entry.name.clone(),
+                category: entry.category.clone(),
                 has_logo: entry.has_logo,
-                guide_id: entry.guide_id,
+                guide_id: entry.guide_id.clone(),
             });
         }
     }
-    Ok(PublishedLineup { channels })
+    Ok(PublishedLineup { channels, pools })
 }
 
 fn persist_publication(
     data_dir: &Path,
     lineup: PublishedLineup,
     upstream: Option<File>,
+    previous: Option<&Publication>,
+    refresh: bool,
 ) -> crate::Result<(Publication, PublishReport)> {
     let published = data_dir.join("published");
     fs::create_dir_all(&published)?;
-    let publication = Publication {
+    let mut publication = Publication {
+        schedule: HashMap::new(),
         lineup,
         programs_revision: Uuid::new_v4().to_string(),
     };
@@ -114,7 +182,60 @@ fn persist_publication(
     let mut programs_stage = NamedTempFile::new_in(&published)?;
     let stats = {
         let mut guide = BufWriter::new(programs_stage.as_file_mut());
-        let stats = write_mapped_programs(&mut guide, &lineup.channels, upstream)?;
+        let mut stats = write_mapped_programs(
+            &mut guide,
+            &lineup.channels,
+            &lineup.pools,
+            upstream,
+            previous,
+        )?;
+        if let Some(previous) = previous.filter(|_| refresh) {
+            if stats.total == 0 && (lineup.pools.is_empty() || !stats.saw_program) {
+                return Err(
+                    "The refreshed XMLTV guide has no program listings for the published channels"
+                        .into(),
+                );
+            }
+            let missing = lineup
+                .channels
+                .iter()
+                .filter(|channel| {
+                    channel.pool_id.is_none() && !stats.covered.contains(channel.number.as_str())
+                })
+                .map(|channel| {
+                    let number = channel.number.as_str();
+                    (
+                        number,
+                        vec![ProgramTarget {
+                            number,
+                            category: None,
+                        }],
+                    )
+                })
+                .collect::<HashMap<_, _>>();
+            let retained = if missing.is_empty() {
+                0
+            } else {
+                let old = File::open(previous.programs_path(data_dir))?;
+                let wrapped = BufReader::new(b"<tv>".chain(old).chain(&b"</tv>"[..]));
+                copy_programs(wrapped, &mut guide, &missing, &mut [])?.total
+            };
+
+            stats.total += retained;
+        }
+        for event in stats.schedules.drain().flat_map(|(_, listings)| listings) {
+            if let Some(number) = event.number {
+                publication
+                    .schedule
+                    .entry(number)
+                    .or_default()
+                    .push(ScheduledSlot {
+                        source: event.source,
+                        start: event.start,
+                        stop: event.stop,
+                    });
+            }
+        }
         guide.flush()?;
         stats
     };
@@ -151,69 +272,38 @@ fn persist_publication(
 pub(super) fn refresh_published_guide(
     data_dir: &Path,
     publication: &Publication,
-) -> crate::Result<Option<usize>> {
+) -> crate::Result<Option<(Publication, usize)>> {
     let lineup = &publication.lineup;
     if lineup.channels.is_empty() {
         return Ok(None);
     }
-    let published = data_dir.join("published");
-    fs::create_dir_all(&published)?;
-
     let mut connection = catalog::open(data_dir)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let upstream = open_source_guide(&transaction, data_dir)?
         .ok_or("The source has no imported XMLTV guide")?;
     transaction.commit()?;
 
-    let programs_path = publication.programs_path(data_dir);
-    let mut stage = NamedTempFile::new_in(&published)?;
-    let total = {
-        let mut guide = BufWriter::new(stage.as_file_mut());
-        let stats = write_mapped_programs(&mut guide, &lineup.channels, Some(upstream))?;
-        if stats.total == 0 {
-            return Err(
-                "The refreshed XMLTV guide has no program listings for the published channels"
-                    .into(),
-            );
-        }
-        let missing = lineup
-            .channels
-            .iter()
-            .filter(|channel| !stats.covered.contains(channel.number.as_str()))
-            .map(|channel| {
-                let number = channel.number.as_str();
-                (
-                    number,
-                    vec![ProgramTarget {
-                        number,
-                        category: None,
-                    }],
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        let retained = if missing.is_empty() {
-            0
-        } else {
-            let old = File::open(&programs_path)?;
-            let wrapped = BufReader::new(b"<tv>".chain(old).chain(&b"</tv>"[..]));
-            copy_programs(wrapped, &mut guide, &missing)?.total
-        };
-        guide.flush()?;
-        stats.total + retained
-    };
-    stage.as_file().sync_all()?;
-    stage.persist(programs_path)?;
-    Ok(Some(total))
+    let (next, report) = persist_publication(
+        data_dir,
+        lineup.clone(),
+        Some(upstream),
+        Some(publication),
+        true,
+    )?;
+    Ok(Some((next, report.programs)))
+}
+
+fn guide_revision(connection: &Connection) -> crate::Result<Option<String>> {
+    Ok(connection
+        .query_row("SELECT guide_revision FROM state WHERE id = 1", [], |row| {
+            row.get::<_, Option<String>>(0)
+        })
+        .optional()?
+        .flatten())
 }
 
 fn open_source_guide(connection: &Connection, data_dir: &Path) -> crate::Result<Option<File>> {
-    let guide_revision: Option<String> = connection
-        .query_row("SELECT guide_revision FROM state WHERE id = 1", [], |row| {
-            row.get(0)
-        })
-        .optional()?
-        .flatten();
-    match guide_revision {
+    match guide_revision(connection)? {
         Some(revision) => {
             let revision = Uuid::parse_str(&revision)?;
             Ok(Some(File::open(
@@ -253,17 +343,56 @@ struct ProgramTarget<'a> {
 }
 
 #[derive(Default)]
-struct ProgramStats<'a> {
-    covered: HashSet<&'a str>,
+struct ProgramStats {
+    covered: HashSet<String>,
     total: usize,
+    schedules: HashMap<String, Vec<Listing>>,
+    saw_program: bool,
 }
 
-fn write_mapped_programs<'a>(
+fn preview_pool_schedules(
+    pools: &[Pool],
+    upstream: File,
+    previous: Option<&Publication>,
+) -> crate::Result<HashMap<String, Vec<Listing>>> {
+    let mut input = decoded_reader(upstream, GUIDE_LIMIT)?;
+    let mut planners = pools
+        .iter()
+        .map(|pool| Planner::new(pool, false))
+        .collect::<crate::Result<Vec<_>>>()?;
+    copy_programs(
+        &mut input,
+        &mut std::io::sink(),
+        &HashMap::new(),
+        &mut planners,
+    )?;
+    if input.into_inner().limit() == 0 {
+        return Err("The decoded XMLTV guide exceeds the size limit".into());
+    }
+    Ok(planners
+        .into_iter()
+        .map(|planner| {
+            let pool = planner.pool;
+            let previous_slots = previous
+                .map(|p| p.assignments(&pool.id))
+                .unwrap_or_default();
+            let listings = events::schedule(pool, planner.candidates, &previous_slots)
+                .into_iter()
+                .map(|event| event.listing)
+                .collect();
+            (pool.id.clone(), listings)
+        })
+        .collect())
+}
+
+fn write_mapped_programs(
     output: &mut impl Write,
-    channels: &'a [Channel],
+    channels: &[Channel],
+    pools: &[Pool],
     upstream: Option<File>,
-) -> crate::Result<ProgramStats<'a>> {
-    let mut targets_by_guide: HashMap<&'a str, Vec<ProgramTarget<'a>>> = HashMap::new();
+    previous: Option<&Publication>,
+) -> crate::Result<ProgramStats> {
+    let mut targets_by_guide: HashMap<&str, Vec<ProgramTarget<'_>>> = HashMap::new();
     for channel in channels {
         if let Some(id) = channel.guide_id.as_deref() {
             targets_by_guide.entry(id).or_default().push(ProgramTarget {
@@ -275,7 +404,36 @@ fn write_mapped_programs<'a>(
 
     let stats = if let Some(upstream) = upstream {
         let mut input = decoded_reader(upstream, GUIDE_LIMIT)?;
-        let stats = copy_programs(&mut input, &mut *output, &targets_by_guide)?;
+        let mut planners = pools
+            .iter()
+            .map(|pool| Planner::new(pool, true))
+            .collect::<crate::Result<Vec<_>>>()?;
+        let mut stats = copy_programs(&mut input, &mut *output, &targets_by_guide, &mut planners)?;
+        let mut writer = Writer::new(output);
+        for planner in planners {
+            let pool = planner.pool;
+            let previous_slots = previous
+                .map(|p| p.assignments(&pool.id))
+                .unwrap_or_default();
+            let mut listings = Vec::new();
+            for event in events::schedule(pool, planner.candidates, &previous_slots) {
+                if let (Some(xml), Some(number)) = (event.payload, event.listing.number.as_deref())
+                {
+                    write_program(
+                        &mut writer,
+                        &xml.tag,
+                        &xml.content,
+                        xml.version,
+                        number,
+                        pool.sources[event.priority].category.as_deref(),
+                    )?;
+                    stats.covered.insert(number.to_owned());
+                    stats.total += 1;
+                }
+                listings.push(event.listing);
+            }
+            stats.schedules.insert(pool.id.clone(), listings);
+        }
         if input.into_inner().limit() == 0 {
             return Err("The decoded XMLTV guide exceeds the size limit".into());
         }
@@ -286,131 +444,278 @@ fn write_mapped_programs<'a>(
     Ok(stats)
 }
 
-fn copy_programs<'a, R: BufRead, W: Write>(
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TitleQuery {
+    exclusions: String,
+    #[serde(default)]
+    guide_ids: Vec<String>,
+    #[serde(default)]
+    titles: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct TitleReport {
+    suggestions: Vec<Title>,
+    counts: Option<Vec<usize>>,
+}
+
+#[derive(Serialize)]
+struct Title {
+    title: String,
+    count: usize,
+    pattern: String,
+    matches: Vec<usize>,
+}
+
+pub fn pool_titles(path: &Path, query: TitleQuery) -> crate::Result<TitleReport> {
+    let filter = events::compile_exclusions(&query.exclusions)?;
+    let mut counts = None;
+    let mut titles = if query.guide_ids.is_empty() {
+        // Recheck rules against the visible suggestions without reopening the guide.
+        query.titles.into_iter().map(|title| (title, 0)).collect()
+    } else {
+        let mut totals = vec![0; filter.len()];
+        let mut connection = catalog::open_read_only(path)?;
+        let transaction = connection.transaction()?;
+        let upstream = open_source_guide(&transaction, path)?;
+        transaction.commit()?;
+        let mut frequencies = HashMap::new();
+        if let Some(file) = upstream {
+            let mut input = decoded_reader(file, GUIDE_LIMIT)?;
+            let guides: HashSet<_> = query.guide_ids.into_iter().collect();
+            let now = events::now();
+            xmltv::programmes(
+                &mut input,
+                |id| guides.contains(id),
+                |_, tag, content, version| {
+                    if let Some((_, _, title)) = timed_title(tag, content, version, now)? {
+                        frequencies
+                            .entry(title.to_lowercase())
+                            .or_insert((title, 0usize))
+                            .1 += 1;
+                    }
+                    Ok(())
+                },
+            )?;
+            if input.into_inner().limit() == 0 {
+                return Err("The decoded XMLTV guide exceeds the size limit".into());
+            }
+        }
+        let mut titles = frequencies.into_values().collect::<Vec<_>>();
+        for (title, count) in &titles {
+            for i in filter.matches(title).iter() {
+                totals[i] += count;
+            }
+        }
+        counts = Some(totals);
+        titles.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        titles
+    };
+    titles.truncate(12);
+    let suggestions = titles
+        .into_iter()
+        .map(|(title, count)| Title {
+            matches: filter.matches(&title).iter().collect(),
+            pattern: format!(
+                "^{}$",
+                regex::escape(&title)
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r")
+            ),
+            title,
+            count,
+        })
+        .collect();
+    Ok(TitleReport {
+        suggestions,
+        counts,
+    })
+}
+
+struct ProgrammeXml {
+    tag: BytesStart<'static>,
+    content: String,
+    version: XmlVersion,
+}
+
+struct Planner<'a> {
+    pool: &'a Pool,
+    filter: regex::RegexSet,
+    candidates: Vec<Candidate<Option<std::rc::Rc<ProgrammeXml>>>>,
+    keep_xml: bool,
+}
+
+impl<'a> Planner<'a> {
+    fn new(pool: &'a Pool, keep_xml: bool) -> crate::Result<Self> {
+        Ok(Self {
+            pool,
+            filter: pool.settings.filter()?,
+            candidates: Vec::new(),
+            keep_xml,
+        })
+    }
+}
+
+fn timestamp(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    let format = match digits {
+        12 => "%Y%m%d%H%M %z",
+        14 => "%Y%m%d%H%M%S %z",
+        _ => return None,
+    };
+    let date = &value[..digits];
+    let rest = value[digits..].trim();
+    let offset = match rest {
+        "" | "Z" | "z" | "UTC" | "utc" => std::borrow::Cow::Borrowed("+0000"),
+        s if s.len() == 5
+            && matches!(s.as_bytes()[0], b'+' | b'-')
+            && s[1..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            std::borrow::Cow::Borrowed(s)
+        }
+        s if s.len() == 6
+            && matches!(s.as_bytes()[0], b'+' | b'-')
+            && s.as_bytes()[3] == b':'
+            && s[1..3].bytes().all(|b| b.is_ascii_digit())
+            && s[4..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            std::borrow::Cow::Owned(format!("{}{}", &s[..3], &s[4..]))
+        }
+        _ => return None,
+    };
+    jiff::Timestamp::strptime(format, format!("{date} {offset}"))
+        .ok()
+        .map(jiff::Timestamp::as_second)
+}
+
+fn timed_title(
+    tag: &BytesStart<'_>,
+    content: &str,
+    version: XmlVersion,
+    now: i64,
+) -> crate::Result<Option<(i64, i64, String)>> {
+    let time = |key| xmltv::attribute(version, tag, key).map(|s| s.as_deref().and_then(timestamp));
+    let (Some(start), Some(stop)) = (time("start")?, time("stop")?) else {
+        return Ok(None);
+    };
+    if stop <= start || stop <= now {
+        return Ok(None);
+    }
+    let mut title = String::new();
+    xmltv::match_element(content, version, "title", |text| {
+        title = text.to_owned();
+        !title.is_empty()
+    });
+    Ok((!title.is_empty()).then_some((start, stop, title)))
+}
+
+fn copy_programs<R: BufRead, W: Write>(
     input: R,
     output: W,
-    targets_by_guide: &HashMap<&'a str, Vec<ProgramTarget<'a>>>,
-) -> crate::Result<ProgramStats<'a>> {
-    let mut reader = xmltv::stream_reader(input)?;
-    let mut writer = Writer::new(output);
-    let mut event_buffer = Vec::new();
-    let mut program_buffer = Vec::new();
-    let mut depth = 0_usize;
-    let mut saw_tv = false;
-    let mut version = XmlVersion::Implicit1_0;
-    let mut stats = ProgramStats::default();
-
-    loop {
-        event_buffer.clear();
-        let event = reader
-            .read_event_into(&mut event_buffer)
-            .map_err(|_| "Malformed XMLTV archive")?;
-        match event {
-            Event::Decl(declaration) => {
-                version = declaration
-                    .xml_version()
-                    .map_err(|_| "Invalid XMLTV version")?
+    targets_by_guide: &HashMap<&str, Vec<ProgramTarget<'_>>>,
+    planners: &mut [Planner<'_>],
+) -> crate::Result<ProgramStats> {
+    let mut pool_targets = HashMap::<String, Vec<(usize, usize)>>::new();
+    for (i, planner) in planners.iter().enumerate() {
+        let mut seen = HashSet::new();
+        for (priority, source) in planner.pool.sources.iter().enumerate() {
+            if let Some(id) = &source.guide_id
+                && seen.insert(id)
+            {
+                pool_targets
+                    .entry(id.clone())
+                    .or_default()
+                    .push((i, priority));
             }
-            Event::Start(start) if depth == 0 => {
-                if saw_tv || start.local_name().as_ref() != "tv" {
-                    return Err("Expected an XMLTV archive with a single tv root".into());
-                }
-                saw_tv = true;
-                depth = 1;
-            }
-            Event::Start(start) if depth == 1 && start.local_name().as_ref() == "programme" => {
-                let channel = start
-                    .try_get_attribute("channel")
-                    .map_err(|_| "Invalid XMLTV program channel")?;
-                if let Some(channel) = channel {
-                    let guide_id = channel
-                        .normalized_value(version)
-                        .map_err(|_| "Invalid XMLTV program channel")?;
-                    if let Some(targets) = targets_by_guide.get(guide_id.as_ref()) {
-                        let mut shared_start = BytesStart::new("programme");
-                        for attribute in start.attributes() {
-                            let attribute =
-                                attribute.map_err(|_| "Invalid XMLTV program attribute")?;
-                            let name = attribute.key.as_ref();
-                            if name != "channel" {
-                                let value = attribute
-                                    .normalized_value(version)
-                                    .map_err(|_| "Invalid XMLTV program attribute value")?;
-                                shared_start.push_attribute((name, value.as_ref()));
-                            }
-                        }
-                        program_buffer.clear();
-                        let content = reader
-                            .read_text_into(start.name(), &mut program_buffer)
-                            .map_err(|_| "Malformed XMLTV program")?;
-                        for target in targets {
-                            let mut start = shared_start.borrow();
-                            start.push_attribute(("channel", target.number));
-                            writer.write_event(Event::Start(start))?;
-                            writer.get_mut().write_all(content.as_bytes())?;
-                            if let Some(category) = target.category
-                                && !has_category(&content, version, category)
-                            {
-                                write!(
-                                    writer.get_mut(),
-                                    "<category lang=\"en\">{}</category>",
-                                    escape(category)
-                                )?;
-                            }
-                            writer.write_event(Event::End(shared_start.to_end()))?;
-                            writeln!(writer.get_mut())?;
-                            stats.covered.insert(target.number);
-                            stats.total += 1;
-                        }
-                        continue;
-                    }
-                }
-                depth += 1;
-            }
-            Event::Start(_) => depth += 1,
-            Event::End(_) => depth = depth.checked_sub(1).ok_or("Malformed XMLTV archive")?,
-            Event::Eof => break,
-            _ => {}
         }
     }
-    if !saw_tv || depth != 0 {
-        return Err("Incomplete XMLTV archive".into());
-    }
+    let now = events::now();
+    let mut writer = Writer::new(output);
+    let mut stats = ProgramStats::default();
+    stats.saw_program = xmltv::programmes(
+        input,
+        |id| targets_by_guide.contains_key(id) || pool_targets.contains_key(id),
+        |guide_id, shared_start, content, version| {
+            if let Some(sources) = pool_targets.get(guide_id)
+                && let Some((start, stop, title)) =
+                    timed_title(shared_start, content, version, now)?
+            {
+                let mut xml = None;
+                for &(i, priority) in sources {
+                    let planner = &mut planners[i];
+                    if planner.filter.is_match(&title) {
+                        continue;
+                    }
+                    let payload = planner.keep_xml.then(|| {
+                        xml.get_or_insert_with(|| {
+                            std::rc::Rc::new(ProgrammeXml {
+                                tag: shared_start.to_owned(),
+                                content: content.to_string(),
+                                version,
+                            })
+                        })
+                        .clone()
+                    });
+                    planner.candidates.push(Candidate {
+                        listing: Listing {
+                            source: planner.pool.sources[priority].id.clone(),
+                            start,
+                            stop,
+                            title: title.clone(),
+                            number: None,
+                            source_conflict: false,
+                        },
+                        priority,
+                        payload,
+                    });
+                }
+            }
+            for target in targets_by_guide.get(guide_id).into_iter().flatten() {
+                write_program(
+                    &mut writer,
+                    shared_start,
+                    content,
+                    version,
+                    target.number,
+                    target.category,
+                )?;
+                stats.covered.insert(target.number.to_owned());
+                stats.total += 1;
+            }
+            Ok(())
+        },
+    )?;
     Ok(stats)
 }
 
-fn has_category(content: &str, version: XmlVersion, expected: &str) -> bool {
-    let mut reader = Reader::from_str(content);
-    let mut depth = 0_usize;
-    let mut in_category = false;
-    let mut text = String::new();
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(element)) => {
-                if depth == 0 && element.local_name().as_ref() == "category" {
-                    in_category = true;
-                    text.clear();
-                }
-                depth += 1;
-            }
-            Ok(Event::Text(value)) if in_category => text.push_str(&value.xml_content(version)),
-            Ok(Event::CData(value)) if in_category => text.push_str(&value.xml_content(version)),
-            Ok(Event::GeneralRef(reference)) if in_category => {
-                let _ = xmltv::push_lenient_ref(&mut text, &reference);
-            }
-            Ok(Event::End(_)) => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 && in_category {
-                    if text.trim().eq_ignore_ascii_case(expected) {
-                        return true;
-                    }
-                    in_category = false;
-                }
-            }
-            Ok(Event::Eof) | Err(_) => return false,
-            _ => {}
-        }
+fn write_program(
+    writer: &mut Writer<impl Write>,
+    shared_start: &BytesStart<'_>,
+    content: &str,
+    version: XmlVersion,
+    number: &str,
+    category: Option<&str>,
+) -> crate::Result<()> {
+    let mut start = shared_start.borrow();
+    start.push_attribute(("channel", number));
+    writer.write_event(Event::Start(start))?;
+    writer.get_mut().write_all(content.as_bytes())?;
+    if let Some(category) = category
+        && !xmltv::match_element(content, version, "category", |text| {
+            text.eq_ignore_ascii_case(category)
+        })
+    {
+        write!(
+            writer.get_mut(),
+            "<category lang=\"en\">{}</category>",
+            escape(category)
+        )?;
     }
+    writer.write_event(Event::End(shared_start.to_end()))?;
+    writeln!(writer.get_mut())?;
+    Ok(())
 }
 
 #[cfg(test)]

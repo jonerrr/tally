@@ -3,7 +3,7 @@
 @layer reset {
   *, *::before, *::after { box-sizing: border-box; }
   body, h1, h2, h3, p { margin: 0; }
-  input, select, button { font: inherit; }
+  input, select, button, textarea { font: inherit; }
   #app { display: contents; }
 }
 
@@ -157,6 +157,17 @@
   .batch-row:has(.row-hit:focus-visible) {
     outline: 2px solid var(--color-accent);
     outline-offset: -2px;
+  }
+  .editor-dialog {
+    margin: auto;
+    padding: 0;
+    border: var(--border);
+    border-radius: var(--radius-panel);
+    background: var(--color-surface);
+    color: var(--color-text);
+  }
+  .editor-dialog::backdrop {
+    background: rgba(10, 14, 22, 0.58);
   }
   .check-label input { accent-color: var(--color-primary); }
 }

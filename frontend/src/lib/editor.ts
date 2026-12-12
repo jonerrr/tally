@@ -31,7 +31,19 @@ export type UnpublishedEntry = {
   guide_status: GuideStatus;
 };
 
+export type PoolSettings = { slots: number; exclusions: string };
+export type EventListing = {
+  source_conflict: boolean;
+  title: string;
+  source: string;
+  start: number;
+  stop: number;
+  number: string | null;
+};
+
 export type UnpublishedGroup = {
+  pool?: PoolSettings | null;
+  inactivePool?: PoolSettings;
   id: string;
   name: string;
   start_number: number;
@@ -53,6 +65,7 @@ export type EditorState = {
 };
 
 export type PublishedChannel = {
+  pool_id?: string;
   id: string;
   number: string;
   name: string;
@@ -60,16 +73,30 @@ export type PublishedChannel = {
   has_logo: boolean;
   guide_id: string | null;
 };
-export type PublishedLineup = { channels: PublishedChannel[] };
+type PublishedPool = {
+  id: string;
+  start_number: number;
+  settings: PoolSettings;
+  sources: Pick<PublishedChannel, 'id' | 'guide_id' | 'category'>[];
+};
+export type PublishedLineup = { channels: PublishedChannel[]; pools?: PublishedPool[] };
 
 export type ChangedChannel = {
-  channel: UnpublishedEntry;
+  channel: PublishedChannel;
   previous: PublishedChannel;
   fields: string[];
 };
 
+export type PublishPreview = {
+  groups: UnpublishedGroup[];
+  lineup: PublishedLineup;
+  guide_revision: string | null;
+  schedules: Record<string, EventListing[]>;
+};
+
 export type LineupDiff = {
-  added: UnpublishedEntry[];
+  pools: { id: string; name: string; changes: string[] }[];
+  added: PublishedChannel[];
   changed: ChangedChannel[];
   removed: PublishedChannel[];
   hasChanges: boolean;
@@ -144,16 +171,36 @@ export function jsonRequest(method: 'POST' | 'PUT', data: unknown): RequestInit 
   };
 }
 
-export function entryNumber(group: Pick<UnpublishedGroup, 'start_number'>, index: number): string {
+export function entryNumber(group: Pick<UnpublishedGroup, 'start_number' | 'pool'>, index: number): string {
   if (!Number.isInteger(group.start_number) || group.start_number < 1) return '—';
-  return String(group.start_number + index);
+  return group.pool ? `#${index + 1}` : String(group.start_number + index);
 }
 
-export function groupRangeLabel(group: Pick<UnpublishedGroup, 'start_number' | 'entries'>): string {
+export function groupSize(group: UnpublishedGroup) {
+  return group.pool?.slots ?? group.entries.length;
+}
+
+function groupEnd(group: UnpublishedGroup) {
+  return Math.max(1, group.start_number || 1) + Math.max(0, groupSize(group) - 1);
+}
+
+export function groupRangeLabel(group: UnpublishedGroup): string {
   if (!Number.isInteger(group.start_number) || group.start_number < 1) return 'Invalid';
-  if (group.entries.length === 0) return `Starts at ${group.start_number}`;
-  if (group.entries.length === 1) return String(group.start_number);
-  return `${group.start_number}–${group.start_number + group.entries.length - 1}`;
+  const size = groupSize(group);
+  if (!size) return `Starts at ${group.start_number}`;
+  if (size === 1) return String(group.start_number);
+  return `${group.start_number}–${groupEnd(group)}`;
+}
+
+export function showModal(node: HTMLDialogElement) {
+  node.showModal();
+}
+
+// Keep inactive settings local to the draft. Selection only sends the active mode.
+export function updateGroup(group: UnpublishedGroup, changes: Partial<Pick<UnpublishedGroup, 'name' | 'start_number' | 'pool'>>) {
+  const next = { ...group, ...changes };
+  if (group.pool && !next.pool) next.inactivePool = group.pool;
+  return changes.start_number !== undefined || !!group.pool !== !!next.pool ? renumberGroup(next) : next;
 }
 
 export function renumberGroup(group: UnpublishedGroup): UnpublishedGroup {
@@ -221,7 +268,7 @@ export function groupValidationIssues(groups: UnpublishedGroup[]): GroupValidati
     const next = valid[i + 1];
     const prevName = prev.name.trim() || 'Untitled';
     const nextName = next.name.trim() || 'Untitled';
-    const prevEnd = prev.start_number + Math.max(0, prev.entries.length - 1);
+    const prevEnd = groupEnd(prev);
     if (prev.start_number === next.start_number) {
       overlappingIds.add(prev.id);
       overlappingIds.add(next.id);
@@ -249,12 +296,16 @@ export function resolveGroupOverlaps(groups: UnpublishedGroup[]): UnpublishedGro
     }))
     .toSorted((a, b) => a.start_number - b.start_number);
 
+  return assignStarts(ordered, ordered.map((group) => group.start_number));
+}
+
+function assignStarts(ordered: UnpublishedGroup[], slots: number[]) {
   const reassigned: UnpublishedGroup[] = [];
   for (let i = 0; i < ordered.length; i += 1) {
-    let start = ordered[i].start_number;
+    let start = slots[i];
     if (i > 0) {
       const prev = reassigned[i - 1];
-      const prevEnd = prev.start_number + Math.max(0, prev.entries.length - 1);
+      const prevEnd = groupEnd(prev);
       if (start <= prevEnd) {
         start = start % 100 === 0 ? (Math.floor(prevEnd / 100) + 1) * 100 : prevEnd + 1;
       }
@@ -268,9 +319,7 @@ export function nextGroupStartNumber(groups: UnpublishedGroup[]): number {
   if (groups.length === 0) return 100;
   let maxUsed = 0;
   for (const group of groups) {
-    const start = Number.isInteger(group.start_number) && group.start_number >= 1 ? group.start_number : 1;
-    const end = start + Math.max(0, group.entries.length - 1);
-    if (end > maxUsed) maxUsed = end;
+    maxUsed = Math.max(maxUsed, groupEnd(group));
   }
   return (Math.floor(maxUsed / 100) + 1) * 100;
 }
@@ -295,19 +344,7 @@ export function reorderGroups(
   const [moving] = ordered.splice(fromIndex, 1);
   ordered.splice(insertAt, 0, moving);
 
-  const reassigned: UnpublishedGroup[] = [];
-  for (let i = 0; i < ordered.length; i += 1) {
-    let start = slots[i];
-    if (i > 0) {
-      const prev = reassigned[i - 1];
-      const prevEnd = prev.start_number + Math.max(0, prev.entries.length - 1);
-      if (start <= prevEnd) {
-        start = start % 100 === 0 ? (Math.floor(prevEnd / 100) + 1) * 100 : prevEnd + 1;
-      }
-    }
-    reassigned.push(renumberGroup({ ...ordered[i], start_number: start }));
-  }
-  return reassigned;
+  return assignStarts(ordered, slots);
 }
 
 export function moveEntries(
@@ -410,6 +447,7 @@ export function selection(groups: UnpublishedGroup[]) {
       id: group.id,
       name: group.name.trim(),
       start_number: group.start_number,
+      pool: group.pool ?? null,
       entries: group.entries.map((row) => ({
         id: row.id,
         name: row.name_override?.trim() || null,
@@ -426,27 +464,10 @@ export function displayName(row: Pick<UnpublishedEntry, 'name_override' | 'provi
   return row.name_override?.trim() || row.provider_name;
 }
 
-export function publication(groups: UnpublishedGroup[]): PublishedLineup {
-  const channels: PublishedChannel[] = [];
-  for (const group of sortedGroups(groups)) {
-    group.entries.forEach((entry, index) => {
-      channels.push({
-        id: entry.id,
-        number: entryNumber(group, index),
-        name: displayName(entry),
-        category: entry.category || null,
-        has_logo: entry.has_logo,
-        guide_id: entry.guide_id
-      });
-    });
-  }
-  return { channels };
-}
-
-export function channelChanges(row: UnpublishedEntry, previous: PublishedChannel) {
+export function channelChanges(row: UnpublishedEntry | PublishedChannel, previous: PublishedChannel) {
   const fields: string[] = [];
   if (previous.number !== row.number) fields.push('Number');
-  if (previous.name !== displayName(row)) fields.push('Name');
+  if (previous.name !== ('provider_name' in row ? displayName(row) : row.name)) fields.push('Name');
   if (previous.category !== (row.category || null)) fields.push('Category');
   if (previous.guide_id !== row.guide_id) fields.push('Guide');
   if (previous.has_logo !== row.has_logo) fields.push('Logo');
@@ -455,43 +476,118 @@ export function channelChanges(row: UnpublishedEntry, previous: PublishedChannel
 
 const channelOrder = new Intl.Collator('en', { numeric: true });
 
-export function computeDiff(
-  groups: UnpublishedGroup[],
-  published: PublishedLineup | null
-): LineupDiff {
-  const ordered = sortedGroups(groups).flatMap((group) => group.entries);
-  if (!published) {
-    return {
-      added: ordered,
-      changed: [],
-      removed: [],
-      hasChanges: ordered.length > 0
-    };
+export function sourceWarnings(group: UnpublishedGroup) {
+  const seen = new Set<string>();
+  const warnings = new Map<string, string>();
+  for (const entry of group.entries) {
+    if (entry.guide_id && seen.has(entry.guide_id)) warnings.set(entry.id, 'Duplicate · ignored');
+    else if (entry.guide_status === 'missing_guide_entry') warnings.set(entry.id, 'Unmatched');
+    else if (entry.guide_status === 'ambiguous_name') warnings.set(entry.id, 'Ambiguous');
+    else if (!entry.guide_id) warnings.set(entry.id, 'No guide');
+    if (entry.guide_id) seen.add(entry.guide_id);
   }
-  const previousMap = new Map(published.channels.map((row) => [row.id, row]));
-  const added: UnpublishedEntry[] = [];
+  return warnings;
+}
+
+export function sourceWarningDetail(group: UnpublishedGroup, entryId: string): string | null {
+  if (!group.pool) return null;
+  const seen = new Map<string, { index: number; entry: UnpublishedEntry }>();
+  for (let index = 0; index < group.entries.length; index += 1) {
+    const entry = group.entries[index];
+    const owner = entry.guide_id ? seen.get(entry.guide_id) : undefined;
+    if (entry.id === entryId) {
+      if (owner) {
+        return `Duplicate guide ID: #${owner.index + 1} (${displayName(owner.entry)}) already uses this guide, so this source will be ignored.`;
+      }
+      if (entry.guide_status === 'missing_guide_entry') {
+        return 'The selected guide ID is missing from the imported XMLTV guide.';
+      }
+      if (entry.guide_status === 'ambiguous_name') {
+        return 'Multiple XMLTV guide entries share this channel name. Pick a specific guide entry below.';
+      }
+      if (!entry.guide_id) {
+        return 'No XMLTV guide is matched to this source, so its events cannot be scheduled.';
+      }
+      return null;
+    }
+    if (entry.guide_id && !owner) {
+      seen.set(entry.guide_id, { index, entry });
+    }
+  }
+  return null;
+}
+
+function poolChanges(groups: UnpublishedGroup[], published: PublishedLineup | null) {
+  const previous = new Map(published?.pools?.map((pool) => [pool.id, pool]));
+  return groups.flatMap(({ id, name, pool, entries }) => {
+    const old = previous.get(id);
+    if (!pool || !old) return [];
+    const changes: string[] = [];
+    if (old.settings.exclusions !== pool.exclusions) changes.push('Exclusions changed');
+    const sources = new Map(old.sources.map((source) => [source.id, source]));
+    const common = entries.filter((entry) => sources.has(entry.id));
+    const added = entries.length - common.length;
+    const removed = old.sources.length - common.length;
+    if (added) changes.push(`${added} ${added === 1 ? 'source' : 'sources'} added`);
+    if (removed) changes.push(`${removed} ${removed === 1 ? 'source' : 'sources'} removed`);
+    const ids = new Set(common.map((entry) => entry.id));
+    if (old.sources.filter((row) => ids.has(row.id)).some((row, i) => row.id !== common[i].id)) {
+      changes.push('Source priority changed');
+    }
+    if (common.some((row) => sources.get(row.id)?.guide_id !== row.guide_id)) changes.push('Guide mappings changed');
+    if (common.some((row) => (sources.get(row.id)?.category ?? null) !== (row.category || null))) {
+      changes.push('Categories changed');
+    }
+    return changes.length ? [{ id, name, changes }] : [];
+  });
+}
+
+// The toolbar only counts edits. Rust constructs virtual channels and their IDs for review.
+export function draftSummary(groups: UnpublishedGroup[], published: PublishedLineup | null) {
+  const rows = new Map(published?.channels.map((row) => [row.id, row]));
+  const slots = Object.groupBy(published?.channels.filter((row) => row.pool_id) ?? [], (row) => row.pool_id!);
+  const selected = new Set<string>();
+  let added = 0;
+  let changed = poolChanges(groups, published).length;
+  for (const group of groups) {
+    if (group.pool) {
+      const old = slots[group.id] ?? [];
+      added += Math.max(0, group.pool.slots - old.length);
+      old.slice(0, group.pool.slots).forEach((row, index) => {
+        rows.delete(row.id);
+        if (row.number !== String(group.start_number + index) || row.name !== `${group.name.trim()} ${index + 1}`) changed++;
+      });
+    }
+    for (const entry of group.entries) {
+      selected.add(entry.id);
+      if (group.pool) continue;
+      const old = rows.get(entry.id);
+      if (!old) added++;
+      else if (channelChanges(entry, old).length) changed++;
+      rows.delete(entry.id);
+    }
+  }
+  const restorable = [...rows.values()].filter((row) => !row.pool_id && !selected.has(row.id))
+    .sort((a, b) => channelOrder.compare(a.number, b.number));
+  return { added, changed, removed: rows.size, restorable, hasChanges: added + changed + rows.size > 0 };
+}
+
+export function computeDiff(preview: PublishPreview, published: PublishedLineup | null): LineupDiff {
+  const previousMap = new Map(published?.channels.map((row) => [row.id, row]));
+  const pools = poolChanges(preview.groups, published);
+  const added: PublishedChannel[] = [];
   const changed: ChangedChannel[] = [];
-  for (const channel of ordered) {
+  for (const channel of preview.lineup.channels) {
     const previous = previousMap.get(channel.id);
-    if (!previous) {
-      added.push(channel);
-      continue;
-    }
-    previousMap.delete(channel.id);
-    const fields = channelChanges(channel, previous);
-    if (fields.length > 0) {
-      changed.push({ channel, previous, fields });
+    if (!previous) added.push(channel);
+    else {
+      const fields = channelChanges(channel, previous);
+      if (fields.length) changed.push({ channel, previous, fields });
+      previousMap.delete(channel.id);
     }
   }
-  const removed = [...previousMap.values()].toSorted((a, b) =>
-    channelOrder.compare(a.number, b.number)
-  );
-  return {
-    added,
-    changed,
-    removed,
-    hasChanges: added.length > 0 || changed.length > 0 || removed.length > 0
-  };
+  const removed = [...previousMap.values()];
+  return { pools, added, changed, removed, hasChanges: added.length + changed.length + removed.length + pools.length > 0 };
 }
 
 export function debouncedRequest<T>(
@@ -521,4 +617,21 @@ export function debouncedRequest<T>(
   }
 
   return { run, cancel };
+}
+
+// Count distinct feeds at each boundary. Stops precede starts for adjacent events.
+export function peakSlots(events: EventListing[]) {
+  const points = events.flatMap((row) => [
+    { time: row.start, source: row.source, delta: 1 },
+    { time: row.stop, source: row.source, delta: -1 }
+  ]).sort((a, b) => a.time - b.time || a.delta - b.delta);
+  const active = new Map<string, number>();
+  let peak = 0;
+  for (const { source, delta } of points) {
+    const count = (active.get(source) ?? 0) + delta;
+    if (count) active.set(source, count);
+    else active.delete(source);
+    peak = Math.max(peak, active.size);
+  }
+  return peak;
 }

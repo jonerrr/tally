@@ -1,6 +1,7 @@
 <script lang="ts">
   import { beforeNavigate } from "$app/navigation";
   import { onMount } from "svelte";
+  import { SvelteMap, SvelteSet } from "svelte/reactivity";
   import CatalogPanel from "#lib/CatalogPanel.svelte";
   import LineupPanel from "#lib/LineupPanel.svelte";
   import PlexSetup from "#lib/PlexSetup.svelte";
@@ -16,7 +17,9 @@
     newId,
     nextGroupStartNumber,
     nudgeEntries as nudgeEntriesHelper,
-    publication,
+    draftSummary,
+    updateGroup,
+    type PublishPreview,
     renumberGroup,
     reorderGroups,
     resolveGroupOverlaps,
@@ -55,13 +58,12 @@
   let busy = $state("Loading editor…");
   let message = $state("");
   let error = $state("");
-  let review = $state<{
-    groups: UnpublishedGroup[];
+  let review = $state<PublishPreview & {
     selection: Selection;
     previous: PublishedLineup | null;
   } | null>(null);
 
-  const removedCache = new Map<string, RemovedCacheItem>();
+  const removedCache = new SvelteMap<string, RemovedCacheItem>();
 
   const catalogById = $derived(
     new Map(catalogChannels.map((channel) => [channel.id, channel])),
@@ -73,9 +75,6 @@
   );
   const hasUnavailable = $derived(
     groups.some((group) => group.entries.some((entry) => !entry.available)),
-  );
-  const totalEntries = $derived(
-    groups.reduce((sum, group) => sum + group.entries.length, 0),
   );
   const selectedIds = $derived(
     new Set(
@@ -97,16 +96,15 @@
   const dirty = $derived(
     catalogReady && JSON.stringify(selection(groups)) !== savedSelection,
   );
-  const diff = $derived(computeDiff(groups, published));
+  const diff = $derived(draftSummary(groups, published));
   const canSave = $derived(dirty && !hasInvalidGroups);
   const canReview = $derived(
-    (diff.hasChanges || dirty) &&
-      (!!published || totalEntries > 0) &&
+    diff.hasChanges &&
       !hasUnavailable &&
       !hasInvalidGroups,
   );
   const reviewDiff = $derived(
-    review ? computeDiff(review.groups, review.previous) : diff,
+    review ? computeDiff(review, review.previous) : null,
   );
 
   beforeNavigate((navigation) => {
@@ -180,7 +178,8 @@
     draft = selection(nextGroups),
   ) {
     const ordered = sortedGroups(nextGroups);
-    groups = ordered;
+    const inactive = new Map(groups.map((group) => [group.id, group.inactivePool]));
+    groups = ordered.map((group) => group.pool ? group : { ...group, inactivePool: inactive.get(group.id) });
     savedSelection = JSON.stringify(selection(ordered));
     savedDraft = draft;
     target = initialTarget;
@@ -264,7 +263,7 @@
     }
     const destGroup = nextGroups.find((group) => group.id === destGroupId)!;
 
-    const existing = new Set(selectedIds);
+    const existing = new SvelteSet(selectedIds);
     const added: UnpublishedEntry[] = [];
     for (const channel of channels) {
       if (existing.has(channel.id)) continue;
@@ -342,10 +341,10 @@
 
   function editGroup(
     groupId: string,
-    changes: Partial<Pick<UnpublishedGroup, "name" | "start_number">>,
+    changes: Partial<Pick<UnpublishedGroup, "name" | "start_number" | "pool">>,
   ) {
     groups = groups.map((group) =>
-      group.id === groupId ? renumberGroup({ ...group, ...changes }) : group,
+      group.id === groupId ? updateGroup(group, changes) : group,
     );
     error = "";
   }
@@ -470,7 +469,7 @@
       ...group,
       entries: [...group.entries],
     }));
-    const existing = new Set(selectedIds);
+    const existing = new SvelteSet(selectedIds);
     const restoredIds: string[] = [];
 
     for (const channel of channels) {
@@ -578,20 +577,20 @@
     return perform("Preparing publication…", async () => {
       const ordered = sortedGroups(groups);
       const draft = selection(ordered);
-      const previewGroups = await api<UnpublishedGroup[]>(
+      const preview = await api<PublishPreview>(
         "/publish-preview",
         jsonRequest("POST", draft),
       );
-      review = { groups: previewGroups, selection: draft, previous: published };
+      review = { ...preview, selection: draft, previous: published };
     });
   }
 
   function confirmPublish() {
     const approved = review;
-    if (!approved || !reviewDiff.hasChanges) return;
+    if (!approved || !reviewDiff?.hasChanges) return;
     return perform("Publishing lineup…", async () => {
       review = null;
-      const expected = publication(approved.groups);
+      const expected = approved.lineup;
       const result = await api<PublishReport>(
         "/publish",
         jsonRequest("POST", {
@@ -599,6 +598,7 @@
           selection: approved.selection,
           previous: approved.previous,
           expected,
+          guide_revision: approved.guide_revision,
         }),
       );
       const preserved = hasTarget(approved.groups, target)
@@ -607,7 +607,7 @@
       setUnpublished(approved.groups, preserved, approved.selection);
       removedCache.clear();
       published = expected;
-      message = `Published ${result.channels} channels with ${result.programs.toLocaleString()} program listings (${result.channels_with_programs} channels with guide data).`;
+      message = `Published ${result.channels} ${result.channels === 1 ? "channel" : "channels"} · ${result.programs.toLocaleString()} listings · ${result.channels_with_programs} with guide data.`;
     });
   }
 </script>
@@ -652,14 +652,14 @@
               disabled={!!busy || !canReview}
               onclick={reviewPublish}
             >
-              {#if diff.added.length}<span class="add">
-                  +{diff.added.length}
+              {#if diff.added}<span class="add">
+                  +{diff.added}
                 </span>{/if}
-              {#if diff.changed.length}<span class="chg">
-                  ~{diff.changed.length}
+              {#if diff.changed}<span class="chg">
+                  ~{diff.changed}
                 </span>{/if}
-              {#if diff.removed.length}<span class="rem">
-                  −{diff.removed.length}
+              {#if diff.removed}<span class="rem">
+                  −{diff.removed}
                 </span>{/if}
             </button>
           {/if}
@@ -726,7 +726,7 @@
       <LineupPanel
         bind:this={lineupRef}
         {groups}
-        removed={diff.removed}
+        removed={diff.restorable}
         {target}
         {overlappingIds}
         groupConflictMessages={groupIssues.messagesByGroup}
@@ -760,16 +760,18 @@
   {/if}
 </main>
 
-<PublishDialog
-  open={!!review}
-  diff={reviewDiff}
-  disabled={!!busy}
-  canPublish={reviewDiff.hasChanges}
-  onclose={() => {
-    review = null;
-  }}
-  onconfirm={confirmPublish}
-/>
+{#if review && reviewDiff}
+  <PublishDialog
+    diff={reviewDiff}
+    groups={review.groups}
+    schedules={review.schedules}
+    disabled={!!busy}
+    onclose={() => {
+      review = null;
+    }}
+    onconfirm={confirmPublish}
+  />
+{/if}
 
 <style>
   .page {

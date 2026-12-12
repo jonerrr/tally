@@ -19,6 +19,7 @@
     groups,
     status,
     statusSummary,
+    poolWarning = null,
     disabled,
     onmovetogroup,
     oneditentry,
@@ -32,6 +33,7 @@
     groups: UnpublishedGroup[];
     status: 'live' | 'new' | 'edited';
     statusSummary: string;
+    poolWarning?: string | null;
     disabled: boolean;
     onmovetogroup: (targetGroupId: string) => void;
     oneditentry: (changes: Partial<UnpublishedEntry>) => void;
@@ -54,8 +56,12 @@
   {/if}
   <div class="inspector-title">
     <h3>{displayName(entry)}</h3>
-    <p class={['status-line', { live: status === 'live', edited: status !== 'live' }]}>
-      Ch. {entryNumber(group, entryIndex)} · {group.name} · {statusSummary}
+    <p class={['status-line', !group.pool && { live: status === 'live', edited: status !== 'live' }]}>
+      {#if group.pool}
+        {group.name} · Source priority {entryIndex + 1}
+      {:else}
+        Ch. {entryNumber(group, entryIndex)} · {group.name} · {statusSummary}
+      {/if}
     </p>
   </div>
 </div>
@@ -64,6 +70,8 @@
   <p class="danger-notice" role="alert">
     This channel is missing from the source catalog. Remove it before publishing.
   </p>
+{:else if poolWarning}
+  <p class="warning-notice" role="status">{poolWarning}</p>
 {/if}
 
 <div class="fields">
@@ -96,7 +104,7 @@
     </select>
   </label>
   <label class="display-name">
-    Display name
+    {group.pool ? 'Source label' : 'Display name'}
     <input
       value={entry.name_override ?? ''}
       placeholder={entry.provider_name}
@@ -107,7 +115,7 @@
 </div>
 
 <div class="position-bar">
-  <span class="muted">Position {entryIndex + 1} of {group.entries.length}</span>
+  <span class="muted">{group.pool ? 'Priority' : 'Position'} {entryIndex + 1} of {group.entries.length}</span>
   <div class="order-buttons">
     <button
       class="editor-button small"
@@ -165,12 +173,19 @@
   .status-line.edited {
     color: var(--color-accent);
   }
-  .danger-notice {
+  .danger-notice,
+  .warning-notice {
     padding: var(--space-2) var(--space-3);
     border-radius: var(--radius-control);
+    font-size: var(--text-small);
+  }
+  .danger-notice {
     background: var(--color-danger-bg);
     color: var(--color-danger);
-    font-size: var(--text-small);
+  }
+  .warning-notice {
+    background: var(--color-notice-bg);
+    color: var(--color-notice);
   }
   .fields {
     display: grid;

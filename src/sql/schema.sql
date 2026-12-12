@@ -31,7 +31,10 @@ CREATE INDEX IF NOT EXISTS guide_channels_name_key ON guide_channels (name_key);
 CREATE TABLE IF NOT EXISTS unpublished_groups (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    start_number INTEGER NOT NULL UNIQUE CHECK (start_number >= 1)
+    pool_slots INTEGER,
+    exclusions TEXT,
+    start_number INTEGER NOT NULL UNIQUE CHECK (start_number >= 1),
+    CHECK ((pool_slots IS NULL AND exclusions IS NULL) OR (pool_slots BETWEEN 1 AND 256 AND exclusions IS NOT NULL))
 );
 
 CREATE TABLE IF NOT EXISTS unpublished_entries (

@@ -394,13 +394,13 @@ fn save_with_nulls(second_start: u32) -> Value {
             "id": "g-one",
             "name": "News One",
             "start_number": 101,
-            "entries": [{"id":"one", "name":null, "guide_id":null, "category":null}]
+            "pool":null, "entries": [{"id":"one", "name":null, "guide_id":null, "category":null}]
         },
         {
             "id": "g-two",
             "name": "News Two",
             "start_number": second_start,
-            "entries": [{"id":"two", "name":null, "guide_id":"west", "category":"News"}]
+            "pool":null, "entries": [{"id":"two", "name":null, "guide_id":"west", "category":"News"}]
         }
     ]})
 }
@@ -413,22 +413,10 @@ async fn review(app: &Router, selection: Value) -> Value {
         Value::Null
     };
     let preview = mutation(app, "POST", "/api/publish-preview", selection.clone()).await;
-    let mut groups: Vec<Value> = serde_json::from_str(&read_text(preview).await).unwrap();
-    groups.sort_by_key(|group| group["start_number"].as_u64().unwrap());
-    let channels = groups
-        .into_iter()
-        .flat_map(|group| group["entries"].as_array().unwrap().clone())
-        .map(|row| {
-            json!({
-                "id": row["id"], "number": row["number"], "name": row["name"],
-                "category": row["category"], "has_logo": row["has_logo"],
-                "guide_id": row["guide_id"]
-            })
-        })
-        .collect::<Vec<_>>();
+    let preview: Value = serde_json::from_str(&read_text(preview).await).unwrap();
     json!({
         "draft": editor["draft"], "selection": selection,
-        "previous": previous, "expected": {"channels": channels}
+        "previous": previous, "expected":preview["lineup"],"guide_revision":preview["guide_revision"]
     })
 }
 
@@ -628,4 +616,83 @@ async fn read_text(response: Response) -> String {
             .to_vec(),
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn virtual_tuner_routes_survive_restart_and_become_idle_after_refresh() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let db = crate::catalog::init(path).unwrap();
+    let revision = uuid::Uuid::new_v4();
+    db.execute(
+        "INSERT INTO state(id,catalog_imported,guide_revision) VALUES(1,1,?1)",
+        [revision.to_string()],
+    )
+    .unwrap();
+    db.execute_batch("INSERT INTO source_channels VALUES ('a',1,'A','Sports','a','one',NULL,'https://provider.test/feed');
+        INSERT INTO guide_channels VALUES ('one','A','a','one');").unwrap();
+    std::fs::create_dir(path.join("guides")).unwrap();
+    let archive = path.join(format!("guides/{revision}.xmltv"));
+    let listings = |title: &str| {
+        format!(
+            "<tv><programme channel='one' start='20200101000000 +0000' stop='20990101000000 +0000'><title>{title}</title></programme></tv>"
+        )
+    };
+    std::fs::write(&archive, listings("Match")).unwrap();
+    let store = LineupStore::open(path.to_owned()).unwrap();
+    let settings = json!({"slots":1,"exclusions":"^idle$"});
+    let selection = json!({"groups":[{"id":"sports","name":"Sports","start_number":900,"pool":settings,"entries":[{"id":"a"}]}]});
+    let preview = crate::lineup::publishing::preview(
+        path,
+        serde_json::from_value(selection.clone()).unwrap(),
+        None,
+    )
+    .unwrap();
+    let stream = format!("/stream/{}", preview.lineup.channels[0].id);
+    store.publish(serde_json::from_value(json!({
+        "draft":{"groups":[]},"previous":null,"selection":selection,"expected":preview.lineup,"guide_revision":preview.guide_revision
+    })).unwrap()).await.unwrap();
+    let store = LineupStore::open(path.to_owned()).unwrap();
+    let tuner = server::tuner_router(AppState {
+        device_id: store.device_id().unwrap(),
+        store: store.clone(),
+        tuner: Tuner::new("ffmpeg".into(), 1).unwrap(),
+        base_url: "http://tuner.example:5004".into(),
+        images: crate::images::Images::new("http://tuner.example".into()).unwrap(),
+        tuner_count: 1,
+        refresh: None,
+    });
+    let lineup = request_json(&tuner, "/lineup.json").await;
+    assert_eq!(
+        lineup[0]["URL"],
+        format!("http://tuner.example:5004{stream}")
+    );
+    assert_eq!(
+        request(&tuner, "HEAD", &stream).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(&tuner, "HEAD", "/auto/v900").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(&tuner, "HEAD", "/stream/a").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    std::fs::write(&archive, "<tv>").unwrap();
+    assert!(store.refresh_guide().await.is_err());
+    assert_eq!(
+        request(&tuner, "HEAD", "/auto/v900").await.status(),
+        StatusCode::OK
+    );
+    std::fs::write(&archive, listings("Idle")).unwrap();
+    assert_eq!(store.refresh_guide().await.unwrap(), Some(0));
+    assert_eq!(request_json(&tuner, "/lineup.json").await, lineup);
+    assert_eq!(
+        request(&tuner, "GET", "/auto/v900").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let guide = read_text(request(&tuner, "GET", "/guide.xml").await).await;
+    assert!(guide.contains("Sports 1"));
+    assert!(!guide.contains("<programme"));
 }

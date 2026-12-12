@@ -226,3 +226,28 @@ fn save_sorts_groups_by_start_number_and_trims_names() {
         Some("Sports Two")
     );
 }
+
+#[test]
+fn event_pool_validates_filters_and_reserves_its_virtual_channel_range() {
+    let group = |slots, exclusions| {
+        serde_json::from_value(json!({"groups":[
+        {"id":"a","name":"Pool","start_number":100,"pool":{"slots":slots,"exclusions":exclusions}},
+        {"id":"b","name":"News","start_number":102}
+    ]})).unwrap()
+    };
+    assert!(validate(&group(2, "")).is_ok());
+    assert!(validate(&group(3, "")).is_err());
+    assert!(validate(&group(0, "")).is_err());
+    let message = validate(&group(1, "valid\n\n[")).unwrap_err().to_string();
+    assert!(message.contains("Pool") && message.contains("line 3"));
+
+    let max_start: Selection = serde_json::from_value(json!({"groups":[
+        {"id":"a","name":"Pool","start_number":u32::MAX,"pool":{"slots":1,"exclusions":""},"entries":[
+            {"id":"one","name":null},
+            {"id":"two","name":"   "}
+        ]}
+    ]}))
+    .unwrap();
+    let blank_message = validate(&max_start).unwrap_err().to_string();
+    assert!(blank_message.contains("#2"));
+}

@@ -224,7 +224,10 @@ async fn tune(
     else {
         return unknown_channel();
     };
-    match app.store.stream_url(channel.id.clone()).await {
+    let Some(source) = lineup.source(channel) else {
+        return stream::tune_error(StatusCode::SERVICE_UNAVAILABLE, "806", "No event scheduled");
+    };
+    match app.store.stream_url(source).await {
         Ok(Some(_)) if method == Method::HEAD => stream::transport_stream(Body::empty()),
         Ok(Some(url)) => app.tuner.tune_upstream(url).await,
         Ok(None) => stream::tune_error(

@@ -79,6 +79,21 @@ Publishing an empty draft clears an existing tuner lineup. If another editor cha
 
 Publishing updates the live tuner lineup and filtered XMLTV guide atomically, injecting the selected `<category>` tag into program listings when missing. The Xtream API uses provider stream IDs to preserve channel selections across refreshes. Guide refreshes update program listings using the published channel numbers, categories, and guide mappings. A failed guide refresh leaves the previous guide available.
 
+### Event pools
+
+Select a group and change **Publish group as** to **Event pool**. Set the starting number and the number of virtual channels. For example, a pool named Hockey with two slots starting at 900 publishes Hockey 1 and Hockey 2 on 900 and 901 regardless of how many sources you add.
+
+1. Add event feeds to the group and check their XMLTV mappings. If multiple sources share a guide ID, the first source wins.
+2. Select **Find titles to exclude** to pick from up to 12 common titles. Refresh the counts to see how many listings match each rule. Under **Advanced exclusions**, enter one case-insensitive regular expression per line, such as `^No Event Today$` or `^Live in [0-9]+ hours?$`. Blank rules exclude nothing.
+3. Select **Preview schedule** to inspect live, upcoming, and skipped events in your local timezone. Earlier starts take priority, with source order within the group breaking ties. Repeated listings are deduplicated. Skipped events show whether the pool is full or another listing is using the same source. More slots only help when the pool is full.
+4. Select **Publish** to review lineup changes. Expand a pool to check its schedule. If the guide changes during review, review the new schedule before publishing.
+
+Tally uses the first nonempty XMLTV title and requires valid start and stop times. Listings without an offset use UTC. Missing listings leave a slot idle. Tally never reads game times from provider channel names or probes streams to decide which events to schedule.
+
+Guide refreshes rebuild the schedule using published settings. Previews, publications, and refreshes keep an event on its previous slot when available. Renumbering a pool preserves its stream URLs. The virtual channels stay visible in Plex even when idle. Tuning an idle slot returns HTTP 503. Each tune opens the source scheduled at that instant. An open stream stays on its original source, so tune again for the next event. Plex fetches guide changes separately.
+
+This release uses database schema 6 and a new publication format. Start with a fresh `DATA_DIR` and recreate the lineup. There is no migration.
+
 ## Connect Plex
 
 Add the tuner using its reachable origin on port `5004` and point Plex to `/guide.xml` at the same origin. For a remote Plex instance, set `BIND_ADDR` to an address Plex can reach and `TUNER_URL` to the origin Plex should use. Refresh the guide or rescan channels from Plex when needed.

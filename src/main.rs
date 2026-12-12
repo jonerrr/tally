@@ -31,7 +31,7 @@ struct PublishConflict;
 
 impl std::fmt::Display for PublishConflict {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        output.write_str("The draft, published lineup, or catalog changed. Reload the editor and review the changes again.")
+        output.write_str("The draft, published lineup, guide, or catalog changed. Reload the editor and review the changes again.")
     }
 }
 

@@ -28,6 +28,7 @@ pub fn router() -> Router<AppState> {
         .route("/images/channels/{id}", get(channel_logo))
         .route("/channel-test", post(test_channel))
         .route("/unpublished", put(save_unpublished))
+        .route("/pool-titles", post(pool_titles))
         .route("/publish-preview", post(preview_publish))
         .route("/publish", post(publish))
 }
@@ -222,11 +223,22 @@ async fn save_unpublished(
     database(&app, move |path| unpublished::save(path, selection)).await
 }
 
+async fn pool_titles(
+    State(app): State<AppState>,
+    Json(query): Json<publishing::TitleQuery>,
+) -> ApiResult {
+    database(&app, move |path| publishing::pool_titles(path, query)).await
+}
+
 async fn preview_publish(
     State(app): State<AppState>,
     Json(selection): Json<Selection>,
 ) -> ApiResult {
-    database(&app, move |path| publishing::preview(path, selection)).await
+    let previous = app.store.read().await;
+    database(&app, move |path| {
+        publishing::preview(path, selection, previous)
+    })
+    .await
 }
 
 async fn publish(State(app): State<AppState>, Json(request): Json<PublishRequest>) -> ApiResult {
