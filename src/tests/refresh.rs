@@ -14,9 +14,33 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{RefreshError, RefreshReport, Runner, Schedule, Timers};
+use super::{
+    Account, CatalogSource, ImportSettings, RefreshError, RefreshReport, Runner, Schedule, Timers,
+};
 use crate::catalog;
 use crate::lineup::published::LineupStore;
+
+#[test]
+fn xtream_guide_uses_the_base_path_and_encoded_credentials_unless_overridden() {
+    let source = || CatalogSource::Xtream {
+        account: Account::new(
+            "https://provider.test:8443/iptv/",
+            "user+1".into(),
+            "p&ss=word".into(),
+        )
+        .unwrap(),
+        output: None,
+    };
+    let settings = ImportSettings::new(source(), None).unwrap();
+    assert_eq!(
+        settings.guide_url.unwrap().as_str(),
+        "https://provider.test:8443/iptv/xmltv.php?username=user%2B1&password=p%26ss%3Dword"
+    );
+    let custom = "https://guide.test/listings.xml?token=abc";
+    let settings = ImportSettings::new(source(), Some(custom)).unwrap();
+    assert_eq!(settings.guide_url.unwrap().as_str(), custom);
+    assert!(ImportSettings::new(source(), Some("invalid")).is_err());
+}
 
 struct MockUpstream {
     catalog_fetches: AtomicUsize,
@@ -43,6 +67,10 @@ impl MockUpstream {
 async fn start_mock_upstream(state: Arc<MockUpstream>) -> (String, tokio::task::JoinHandle<()>) {
     let app = Router::new()
         .route("/player_api.php", get(player_api))
+        .route(
+            "/channels.m3u",
+            get(|| async { "#EXTM3U\n#EXTINF:-1,Sports\n/live.ts\n" }),
+        )
         .route("/xmltv.php", get(xmltv))
         .with_state(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -109,10 +137,9 @@ async fn manual_refresh_updates_catalog_and_guide_and_rejects_overlap_without_qu
 
     let upstream = MockUpstream::new(false, true);
     let (base_url, server_task) = start_mock_upstream(upstream.clone()).await;
-    let guide_url = format!("{base_url}/xmltv.php");
     let schedule = Schedule::for_test(
         &base_url,
-        Some(&guide_url),
+        None,
         Duration::from_secs(3600),
         Duration::from_secs(3600),
     )
@@ -160,13 +187,13 @@ async fn manual_refresh_handles_no_guide_partial_failure_backoff_and_shutdown() 
     let upstream = MockUpstream::new(true, false);
     let (base_url, server_task) = start_mock_upstream(upstream.clone()).await;
 
-    let no_guide_schedule = Schedule::for_test(
-        &base_url,
-        None,
-        Duration::from_secs(3600),
-        Duration::from_secs(3600),
-    )
-    .unwrap();
+    let playlist = url::Url::parse(&format!("{base_url}/channels.m3u")).unwrap();
+    let no_guide_schedule = Schedule {
+        settings: ImportSettings::new(CatalogSource::M3u(playlist), None).unwrap(),
+        catalog_interval: Duration::from_secs(3600),
+        guide_interval: Duration::from_secs(3600),
+        client: super::import::client().unwrap(),
+    };
     let no_guide_shutdown = CancellationToken::new();
     let (no_guide_refresher, no_guide_worker) =
         no_guide_schedule.start(store.clone(), no_guide_shutdown.clone());
@@ -184,15 +211,9 @@ async fn manual_refresh_handles_no_guide_partial_failure_backoff_and_shutdown() 
         Err(RefreshError::Unavailable)
     );
 
-    let guide_url = format!("{base_url}/xmltv.php");
     let guide_interval = Duration::from_secs(600);
-    let schedule = Schedule::for_test(
-        &base_url,
-        Some(&guide_url),
-        Duration::from_secs(3600),
-        guide_interval,
-    )
-    .unwrap();
+    let schedule =
+        Schedule::for_test(&base_url, None, Duration::from_secs(3600), guide_interval).unwrap();
     let future_due = Instant::now() + Duration::from_secs(500);
     let mut timers = Timers {
         next_catalog: Instant::now(),
@@ -215,16 +236,6 @@ async fn manual_refresh_handles_no_guide_partial_failure_backoff_and_shutdown() 
 
     assert_eq!(timers.guide_backoff, guide_interval);
     assert_eq!(timers.next_guide, Some(future_due));
-
-    let connection = catalog::open_read_only(directory.path()).unwrap();
-    let failed: bool = connection
-        .query_row(
-            "SELECT guide_refresh_failed FROM state WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(failed);
 
     server_task.abort();
 }
@@ -285,7 +296,6 @@ async fn scheduled_loop_and_manual_refresh_cooperate_and_stop_on_shutdown() {
 
 #[tokio::test]
 async fn m3u_refresh_imports_relative_streams_matches_xmltv_and_preserves_the_last_good_catalog() {
-    use super::{CatalogSource, ImportSettings};
     use axum::response::Redirect;
     use std::io::Write;
 
@@ -318,10 +328,11 @@ async fn m3u_refresh_imports_relative_streams_matches_xmltv_and_preserves_the_la
     let redirect_task =
         tokio::spawn(async move { axum::serve(redirect_listener, redirect).await.unwrap() });
     let schedule = Schedule {
-        settings: ImportSettings {
-            source: CatalogSource::M3u(url::Url::parse(&playlist).unwrap()),
-            guide_url: Some(base.join("xmltv.php").unwrap()),
-        },
+        settings: ImportSettings::new(
+            CatalogSource::M3u(url::Url::parse(&playlist).unwrap()),
+            Some(base.join("xmltv.php").unwrap().as_str()),
+        )
+        .unwrap(),
         catalog_interval: Duration::from_secs(3600),
         guide_interval: Duration::from_secs(3600),
         client: super::import::client().unwrap(),

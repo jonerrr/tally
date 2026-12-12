@@ -32,7 +32,7 @@ To use the Xtream API, leave `M3U_URL` unset and set these three variables toget
 | `XTREAM_USERNAME` | Provider username                               |
 | `XTREAM_PASSWORD` | Provider password                               |
 
-Set `EPG_URL` to the XMLTV endpoint with your provider credentials to import listings. For Xtream providers this is typically `https://provider.example/xmltv.php?username=USER&password=PASS`.
+Tally uses the same Xtream credentials to download the guide from `xmltv.php` under your base URL. Set `EPG_URL` only if you want to use a different guide.
 
 ### Refresh and server settings
 
@@ -41,7 +41,7 @@ The server imports at startup and then refreshes every six hours by default. The
 | Optional variable                | Default               | Purpose                                                                              |
 | -------------------------------- | --------------------- | ------------------------------------------------------------------------------------ |
 | `XTREAM_OUTPUT`                  | Automatic             | Set to `ts` or `m3u8`. Automatic mode prefers MPEG-TS.                               |
-| `EPG_URL`                        | Unset                 | XMLTV guide URL for either source. Omit for a channels-only import.                  |
+| `EPG_URL`                        | Unset                 | Override the Xtream guide or supply a guide for an M3U playlist.                     |
 | `REFRESH_INTERVAL_MINUTES`       | `360`                 | Minutes between import attempts.                                                     |
 | `GUIDE_REFRESH_INTERVAL_MINUTES` | Catalog interval      | Set a separate XMLTV refresh interval in minutes.                                    |
 | `DATA_DIR`                       | `data`                | SQLite catalog, guide files, and published lineup.                                   |
@@ -50,7 +50,7 @@ The server imports at startup and then refreshes every six hours by default. The
 | `IMAGE_URL`                      | Tuner origin          | Origin for channel logo URLs.                                                        |
 | `WEB_BIND_ADDR`                  | Unset                 | Private address for the editor listener.                                             |
 | `ADMIN_DIR`                      | `frontend/build`      | Directory containing the built editor.                                               |
-| `TUNER_COUNT`                    | `2`                   | Advertised tuner count and concurrent playback limit.                                |
+| `TUNER_COUNT`                    | `1`                   | Advertised tuner count and concurrent playback limit.                                |
 | `FFMPEG`                         | `ffmpeg`              | FFmpeg executable. Install `ffprobe` alongside it.                                   |
 
 ## Run locally
@@ -65,15 +65,15 @@ WEB_BIND_ADDR=127.0.0.1:8080 cargo run
 
 Open `http://127.0.0.1:8080/` to use the editor served by Rust.
 
-The local backend task reads `M3U_URL` and `EPG_URL` from fnox. For frontend development, start `mise run dev:backend` in one terminal. Once the backend is listening, run `mise run dev:frontend` in another for live reload, or `mise run preview:frontend` for the built editor. Open the URL printed by Vite. Both modes proxy `/api` to port `8080`.
+The local backend task reads the three Xtream settings from fnox. For frontend development, start `mise run dev:backend` in one terminal. Once the backend is listening, run `mise run dev:frontend` in another for live reload, or `mise run preview:frontend` for the built editor. Open the URL printed by Vite. Both modes proxy `/api` to port `8080`.
 
 ## Edit and publish
 
 Add channels from the catalog on the left and configure their numbers, display names, Plex categories (`News`, `Sports`, `Movie`, `Series`, `Kids`), and guide matches in your lineup on the right. Guide matching uses the provider's XMLTV ID when available, then a unique exact name. Select **Save** to keep draft edits, or **Publish** to review the changes going to Plex and make them live. Each playback test uses one tuner slot while it checks transport startup and audio compatibility.
 
-Newly added channels get a category suggestion when the provider group or channel name indicates one clearly. You can change or clear it. Use the checkboxes in the catalog to add several channels at once, or in your lineup to update categories, mark event slots, remove channels, or restore removals together.
+Newly added channels get a category suggestion when the provider group or channel name indicates one clearly. You can change or clear it. Use the checkboxes in the catalog to add several channels at once, or in your lineup to update categories, remove channels, or restore removals together.
 
-Mark a channel as an **Event slot** when its listings change with individual games. The editor shows the current or next XMLTV event, and a matched slot can remain in the published guide between games. Catalog announcements appear in the editor when available. Event exports omit expired listings and known provider status messages.
+Leave **Display name** blank to use the full provider name. After a catalog refresh, publish any name changes you want Plex to receive. Guide refreshes update program listings independently.
 
 Publishing an empty draft clears an existing tuner lineup. If another editor changes the draft or published lineup during review, reload the editor and review again. A playback test reports unverified audio when FFprobe cannot inspect the stream.
 

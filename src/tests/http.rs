@@ -25,7 +25,6 @@ async fn tuner_and_editor_serve_separate_routes() {
         images: crate::images::Images::new("http://tuner.example:5004".into()).unwrap(),
         tuner_count: 1,
         refresh: None,
-        guide_interval: None,
     };
     let tuner = server::tuner_router(state.clone());
     let web = server::editor_router(state, &frontend);
@@ -70,7 +69,14 @@ async fn tuner_and_editor_serve_separate_routes() {
     let empty = request_json(&web, "/api/editor").await;
     assert_eq!(
         empty,
-        json!({"refresh_available": false, "catalog_ready": false, "unpublished": [], "has_publication": false, "draft": {"channels": []}})
+        json!({
+            "tuner_url": "http://tuner.example:5004",
+            "refresh_available": false,
+            "catalog_ready": false,
+            "unpublished": [],
+            "has_publication": false,
+            "draft": {"channels": []}
+        })
     );
     for path in ["/discover.json", "/device.xml", "/healthz"] {
         assert!(request(&tuner, "GET", path).await.status().is_success());
@@ -134,7 +140,6 @@ async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishin
         images: crate::images::Images::new("http://tuner.example".into()).unwrap(),
         tuner_count: 1,
         refresh: None,
-        guide_interval: None,
     };
     let app = server::editor_router(state.clone(), &path.join("frontend"));
     let tuner = server::tuner_router(state);
@@ -166,8 +171,8 @@ async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishin
     let save = |number: &str| {
         json!({
             "channels": [
-                {"id":"one","number":"101", "event_slot":false},
-                {"id":"two","number": number, "event_slot":false,"guide_id":"west","category":"News"}
+                {"id":"one","number":"101"},
+                {"id":"two","number": number,"guide_id":"west","category":"News"}
             ]
         })
     };
@@ -182,7 +187,7 @@ async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishin
         &app,
         "PUT",
         unpublished,
-        json!({ "channels": [{"id": "one", "number": "abc", "event_slot":false}] }),
+        json!({ "channels": [{"id": "one", "number": "abc"}] }),
     )
     .await;
     assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -191,7 +196,7 @@ async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishin
         &app,
         "PUT",
         unpublished,
-        json!({ "channels": [{"id": "one", "number": "101", "event_slot":false, "category": "Custom"}] }),
+        json!({ "channels": [{"id": "one", "number": "101", "category": "Custom"}] }),
     )
     .await;
     assert_eq!(bad_category.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -338,8 +343,8 @@ async fn saves_one_unpublished_lineup_and_updates_the_tuner_only_after_publishin
 
 fn save_with_nulls(number: &str) -> Value {
     json!({"channels": [
-        {"id":"one", "number":"101", "event_slot":false, "name":null, "guide_id":null, "category":null},
-        {"id":"two", "number":number, "event_slot":false, "name":null, "guide_id":"west", "category":"News"}
+        {"id":"one", "number":"101", "name":null, "guide_id":null, "category":null},
+        {"id":"two", "number":number, "name":null, "guide_id":"west", "category":"News"}
     ]})
 }
 
@@ -355,7 +360,7 @@ async fn review(app: &Router, selection: Value) -> Value {
     let channels = preview.iter().map(|row| {
         json!({
             "id": row["id"], "number": row["number"], "name": row["name"],
-            "category": row["category"], "event_slot": row["event_slot"], "has_logo": row["has_logo"], "guide_id": row["guide_id"]
+            "category": row["category"], "has_logo": row["has_logo"], "guide_id": row["guide_id"]
         })
     }).collect::<Vec<_>>();
     json!({
@@ -376,107 +381,10 @@ async fn maps_unexpected_database_errors_to_internal_server_error() {
         images: crate::images::Images::new("http://tuner.example:5004".into()).unwrap(),
         tuner_count: 1,
         refresh: None,
-        guide_interval: None,
     };
     let app = server::editor_router(state, &directory.path().join("frontend"));
     let response = request(&app, "GET", "/api/categories").await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-}
-
-#[tokio::test]
-async fn event_schedules_reports_events_missing_entries_and_staleness() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path();
-    let db = crate::catalog::init(path).unwrap();
-    let now = jiff::Timestamp::now().as_second();
-    db.execute(
-        "INSERT INTO state (id, catalog_imported, guide_updated_at, guide_refresh_failed) VALUES (1, 1, ?1, 0)",
-        [now],
-    )
-    .unwrap();
-    db.execute_batch(
-        "INSERT INTO guide_channels VALUES
-           ('upcoming', 'Sports 1', 'sports 1', 'upcoming'),
-           ('idle', 'Sports 2', 'sports 2', 'idle');",
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO guide_programmes (guide_id, start, stop, title) VALUES ('upcoming', ?1, ?2, 'Championship Game')",
-        [now + 300, now + 3900],
-    )
-    .unwrap();
-    let published = path.join("published");
-    std::fs::create_dir(&published).unwrap();
-    let revision = uuid::Uuid::new_v4().to_string();
-    std::fs::write(published.join(format!("{revision}.xml")), "").unwrap();
-    std::fs::write(
-        published.join("lineup.json"),
-        json!({"channels": [], "programs_revision": revision}).to_string(),
-    )
-    .unwrap();
-    let store = LineupStore::open(path.to_owned()).unwrap();
-    let state = AppState {
-        device_id: "TEST1234".into(),
-        store,
-        tuner: Tuner::new("ffmpeg".into(), 1).unwrap(),
-        base_url: "http://tuner.example:5004".into(),
-        images: crate::images::Images::new("http://tuner.example:5004".into()).unwrap(),
-        tuner_count: 1,
-        refresh: None,
-        guide_interval: Some(std::time::Duration::from_secs(600)),
-    };
-    let app = server::editor_router(state, &path.join("frontend"));
-
-    let response = mutation(
-        &app,
-        "POST",
-        "/api/event-schedules",
-        json!({"guide_ids": ["upcoming", "idle", "missing", "upcoming"]}),
-    )
-    .await;
-    let body: Value = serde_json::from_str(&read_text(response).await).unwrap();
-    assert_eq!(body["guide_updated_at"], now);
-    assert!(body["published_updated_at"].is_i64());
-    assert_eq!(body["stale"], false);
-    assert_eq!(body["schedules"]["upcoming"]["title"], "Championship Game");
-    assert_eq!(body["schedules"]["idle"], Value::Null);
-    assert!(body["schedules"].get("missing").is_none());
-
-    db.execute("UPDATE state SET guide_refresh_failed = 1 WHERE id = 1", [])
-        .unwrap();
-    let failed = mutation(
-        &app,
-        "POST",
-        "/api/event-schedules",
-        json!({"guide_ids": ["upcoming"]}),
-    )
-    .await;
-    let failed: Value = serde_json::from_str(&read_text(failed).await).unwrap();
-    assert_eq!(failed["stale"], true);
-
-    db.execute(
-        "UPDATE state SET guide_refresh_failed = 0, guide_updated_at = ?1 WHERE id = 1",
-        [now - 2000],
-    )
-    .unwrap();
-    let expired = mutation(
-        &app,
-        "POST",
-        "/api/event-schedules",
-        json!({"guide_ids": ["upcoming"]}),
-    )
-    .await;
-    let expired: Value = serde_json::from_str(&read_text(expired).await).unwrap();
-    assert_eq!(expired["stale"], true);
-
-    let bad = mutation(
-        &app,
-        "POST",
-        "/api/event-schedules",
-        json!({"guide_ids": [], "extra": true}),
-    )
-    .await;
-    assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
@@ -564,7 +472,6 @@ async fn refresh_endpoint_reports_availability_runs_refresh_and_rejects_overlap(
         images: crate::images::Images::new("http://tuner.example:5004".into()).unwrap(),
         tuner_count: 1,
         refresh: Some(refresher),
-        guide_interval: Some(Duration::from_secs(600)),
     };
     let app = server::editor_router(state, &path.join("frontend"));
 

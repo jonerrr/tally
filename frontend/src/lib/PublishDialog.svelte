@@ -1,12 +1,10 @@
 <script lang="ts">
-  import { displayName, eventScheduleLabel, type EventSchedules, type LineupDiff } from './editor';
+  import { displayName, type LineupDiff } from './editor';
 
-  let { open, diff, schedules, schedulesLoading, disabled, canPublish, onclose, onconfirm }:
+  let { open, diff, disabled, canPublish, onclose, onconfirm }:
     {
       open: boolean;
       diff: LineupDiff;
-      schedules: EventSchedules | null;
-      schedulesLoading: boolean;
       disabled: boolean;
       canPublish: boolean;
       onclose: () => void;
@@ -38,10 +36,7 @@
             {#each diff.added as row (row.id)}
               <li>
                 <span class="number">{row.number}</span>
-                <span>
-                  {displayName(row)}
-                  {#if row.event_slot}<small class="muted">{eventScheduleLabel(row, schedules, schedulesLoading)}</small>{/if}
-                </span>
+                <span>{displayName(row)}</span>
                 {#if row.category}<span class="muted">{row.category}</span>{/if}
               </li>
             {/each}
@@ -60,10 +55,7 @@
                 <span class="number">
                   {previous.number !== nextNumber ? `${previous.number} → ` : ''}{nextNumber}
                 </span>
-                <span>
-                  {previous.name !== nextName ? `${previous.name} → ` : ''}{nextName}
-                  {#if channel.event_slot}<small class="muted">{eventScheduleLabel(channel, schedules, schedulesLoading)}</small>{/if}
-                </span>
+                <span>{previous.name !== nextName ? `${previous.name} → ` : ''}{nextName}</span>
                 <span class="muted">{fields.join(', ')}</span>
               </li>
             {/each}
@@ -100,7 +92,6 @@
 </dialog>
 
 <style>
-  small { display: block; }
   dialog {
     margin: auto;
     padding: 0;

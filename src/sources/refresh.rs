@@ -11,7 +11,7 @@ use super::{
     xtream::{Account, Output},
 };
 use crate::lineup::published::LineupStore;
-use crate::{Result, catalog, optional_env};
+use crate::{Result, optional_env};
 
 enum CatalogSource {
     M3u(Url),
@@ -27,6 +27,15 @@ struct ImportSettings {
 }
 
 impl ImportSettings {
+    fn new(source: CatalogSource, guide_override: Option<&str>) -> Result<Self> {
+        let guide_url = match (guide_override, &source) {
+            (Some(url), _) => Some(import::parse_url(url, "XMLTV guide")?),
+            (None, CatalogSource::Xtream { account, .. }) => Some(account.guide_url()),
+            (None, CatalogSource::M3u(_)) => None,
+        };
+        Ok(Self { source, guide_url })
+    }
+
     fn from_env() -> Result<Option<Self>> {
         let playlist = optional_env("M3U_URL")?;
         let base = optional_env("XTREAM_BASE_URL")?;
@@ -57,12 +66,7 @@ impl ImportSettings {
                 );
             }
         };
-        Ok(Some(Self {
-            source,
-            guide_url: guide_url
-                .map(|url| import::parse_url(&url, "XMLTV guide"))
-                .transpose()?,
-        }))
+        Self::new(source, guide_url.as_deref()).map(Some)
     }
 }
 
@@ -133,24 +137,15 @@ impl Schedule {
         Ok(Self {
             catalog_interval,
             guide_interval,
-            settings: ImportSettings {
-                source: CatalogSource::Xtream {
+            settings: ImportSettings::new(
+                CatalogSource::Xtream {
                     account: Account::new(base_url, "user".into(), "pass".into())?,
                     output: None,
                 },
-                guide_url: guide_url
-                    .map(|url| import::parse_url(url, "XMLTV guide"))
-                    .transpose()?,
-            },
+                guide_url,
+            )?,
             client: import::client()?,
         })
-    }
-
-    pub fn guide_interval(&self) -> Option<Duration> {
-        self.settings
-            .guide_url
-            .as_ref()
-            .map(|_| self.guide_interval)
     }
 
     pub fn start(
@@ -187,14 +182,8 @@ impl Schedule {
         url: Url,
         db_write: &Mutex<()>,
     ) -> Result<(u64, Option<usize>)> {
-        let bytes = import::import_guide(
-            &self.client,
-            store.data_dir().to_owned(),
-            url,
-            self.guide_interval,
-            db_write,
-        )
-        .await?;
+        let bytes =
+            import::import_guide(&self.client, store.data_dir().to_owned(), url, db_write).await?;
         Ok((bytes, store.refresh_guide().await?))
     }
 }
@@ -323,9 +312,6 @@ impl Runner {
                 Err(error) => {
                     report.guide_updated = Some(false);
                     eprintln!("XMLTV guide refresh failed: {error}");
-                    if let Err(error) = record_guide_failure(&self.store, &self.db_write).await {
-                        eprintln!("Could not record the XMLTV guide refresh failure: {error}");
-                    }
                     if !manual || timers.next_guide.is_some_and(|due| due <= Instant::now()) {
                         timers.next_guide = Some(Instant::now() + timers.guide_backoff);
                     }
@@ -356,20 +342,6 @@ fn intervals() -> Result<(Duration, Duration)> {
         catalog,
         read("GUIDE_REFRESH_INTERVAL_MINUTES")?.unwrap_or(catalog),
     ))
-}
-
-async fn record_guide_failure(store: &LineupStore, db_write: &Mutex<()>) -> Result<()> {
-    let path = store.data_dir().to_owned();
-    let _guard = db_write.lock().await;
-    tokio::task::spawn_blocking(move || {
-        catalog::open(&path)?.execute(
-            "INSERT INTO state (id, guide_refresh_failed) VALUES (1, 1)
-             ON CONFLICT(id) DO UPDATE SET guide_refresh_failed = 1",
-            [],
-        )?;
-        Ok(())
-    })
-    .await?
 }
 
 #[cfg(test)]

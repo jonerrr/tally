@@ -1,7 +1,6 @@
 use std::env;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use axum::Router;
 use axum::http::{StatusCode, header};
@@ -27,7 +26,6 @@ pub struct AppState {
     pub device_id: String,
     pub tuner_count: usize,
     pub refresh: Option<sources::refresh::Refresher>,
-    pub guide_interval: Option<Duration>,
 }
 
 pub fn tuner_router(app: AppState) -> Router {
@@ -53,7 +51,7 @@ pub async fn serve(data_dir: PathBuf) -> Result<()> {
         .unwrap_or_else(|_| "127.0.0.1:5004".into())
         .parse()?;
     let tuner_count: usize = env::var("TUNER_COUNT")
-        .unwrap_or_else(|_| "2".into())
+        .unwrap_or_else(|_| "1".into())
         .parse()?;
     if !(1..=Semaphore::MAX_PERMITS).contains(&tuner_count) {
         return Err("TUNER_COUNT is outside the supported range".into());
@@ -74,9 +72,6 @@ pub async fn serve(data_dir: PathBuf) -> Result<()> {
     let device_id = store.device_id()?;
 
     let tuner = Tuner::new(ffmpeg, tuner_count)?;
-    let guide_interval = refresh
-        .as_ref()
-        .and_then(sources::refresh::Schedule::guide_interval);
     let web = if let Some(bind) = optional_env("WEB_BIND_ADDR")? {
         let bind: SocketAddr = bind.parse()?;
         let dir =
@@ -110,7 +105,6 @@ pub async fn serve(data_dir: PathBuf) -> Result<()> {
         device_id,
         tuner_count,
         refresh,
-        guide_interval,
     };
     let web = web.map(|(listener, dir)| (listener, editor_router(app.clone(), &dir)));
     let serve = |listener, router| {

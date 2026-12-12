@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use flate2::bufread::MultiGzDecoder;
-use jiff::Timestamp;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 use tempfile::NamedTempFile;
@@ -100,7 +99,6 @@ pub async fn import_guide(
     client: &reqwest::Client,
     data_dir: PathBuf,
     guide_url: Url,
-    guide_interval: Duration,
     db_write: &tokio::sync::Mutex<()>,
 ) -> crate::Result<u64> {
     let guide_dir = data_dir.join("guides");
@@ -109,8 +107,7 @@ pub async fn import_guide(
         download_file(client, &guide_dir, guide_url, "XMLTV guide", GUIDE_LIMIT).await?;
     let bytes = guide.as_file().metadata()?.len();
     let _guard = db_write.lock().await;
-    tokio::task::spawn_blocking(move || ingest_guide(&data_dir, &guide_dir, guide, guide_interval))
-        .await??;
+    tokio::task::spawn_blocking(move || ingest_guide(&data_dir, &guide_dir, guide)).await??;
     Ok(bytes)
 }
 
@@ -298,22 +295,11 @@ fn replace_channels(data_dir: &Path, entries: Vec<Channel>) -> crate::Result<()>
 
 struct IndexedGuide {
     channels: HashMap<String, String>,
-    programmes: Vec<(String, i64, i64, String)>,
     has_programmes: bool,
 }
 
-fn ingest_guide(
-    data_dir: &Path,
-    guide_dir: &Path,
-    guide: NamedTempFile,
-    guide_interval: Duration,
-) -> crate::Result<()> {
-    let now = Timestamp::now().as_second();
-    let window = guide_interval
-        .saturating_mul(2)
-        .max(Duration::from_secs(24 * 3600));
-    let horizon = now.saturating_add(i64::try_from(window.as_secs()).unwrap_or(i64::MAX / 2));
-    let indexed = parse_guide(guide.reopen()?, now, horizon)?;
+fn ingest_guide(data_dir: &Path, guide_dir: &Path, guide: NamedTempFile) -> crate::Result<()> {
+    let indexed = parse_guide(guide.reopen()?)?;
 
     let mut connection = catalog::open(data_dir)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -339,13 +325,11 @@ fn ingest_guide(
     let finish = || -> crate::Result<()> {
         fs::File::open(guide_dir)?.sync_all()?;
         transaction.execute(
-            "INSERT INTO state (id, guide_revision, guide_updated_at, guide_has_programmes)
-             VALUES (1, ?1, ?2, ?3)
+            "INSERT INTO state (id, guide_revision, guide_has_programmes)
+             VALUES (1, ?1, ?2)
              ON CONFLICT(id) DO UPDATE SET guide_revision = excluded.guide_revision,
-                 guide_updated_at = excluded.guide_updated_at,
-                 guide_has_programmes = excluded.guide_has_programmes,
-                 guide_refresh_failed = 0",
-            params![revision, now, indexed.has_programmes],
+                 guide_has_programmes = excluded.guide_has_programmes",
+            params![revision, indexed.has_programmes],
         )?;
         transaction.commit()?;
         Ok(())
@@ -360,65 +344,26 @@ fn ingest_guide(
     Ok(())
 }
 
-fn parse_guide(file: fs::File, now: i64, horizon: i64) -> crate::Result<IndexedGuide> {
+fn parse_guide(file: fs::File) -> crate::Result<IndexedGuide> {
     let mut channels: HashMap<String, String> = HashMap::new();
-    let mut in_window: HashMap<String, Vec<(i64, i64, String)>> = HashMap::new();
-    let mut next_after: HashMap<String, (i64, i64, String)> = HashMap::new();
     let mut input = decoded_reader(file, GUIDE_LIMIT)?;
-    let has_programmes = xmltv::read(
-        &mut input,
-        |channel| {
-            match channels.entry(channel.id) {
-                Entry::Vacant(entry) => {
-                    entry.insert(channel.name);
-                }
-                Entry::Occupied(mut entry)
-                    if entry.get().is_empty() && !channel.name.is_empty() =>
-                {
-                    *entry.get_mut() = channel.name;
-                }
-                Entry::Occupied(_) => {}
+    let has_programmes = xmltv::read(&mut input, |channel| {
+        match channels.entry(channel.id) {
+            Entry::Vacant(entry) => {
+                entry.insert(channel.name);
             }
-            Ok(())
-        },
-        |programme| {
-            if programme.start <= horizon {
-                in_window.entry(programme.guide_id).or_default().push((
-                    programme.start,
-                    programme.stop,
-                    programme.title,
-                ));
-            } else {
-                match next_after.entry(programme.guide_id) {
-                    Entry::Vacant(entry) => {
-                        entry.insert((programme.start, programme.stop, programme.title));
-                    }
-                    Entry::Occupied(mut entry) if programme.start < entry.get().0 => {
-                        *entry.get_mut() = (programme.start, programme.stop, programme.title);
-                    }
-                    Entry::Occupied(_) => {}
-                }
+            Entry::Occupied(mut entry) if entry.get().is_empty() && !channel.name.is_empty() => {
+                *entry.get_mut() = channel.name;
             }
-            Ok(())
-        },
-        now,
-    )?;
+            Entry::Occupied(_) => {}
+        }
+        Ok(())
+    })?;
     if input.into_inner().limit() == 0 {
         return Err("The decoded XMLTV guide exceeds the size limit".into());
     }
-    let mut programmes =
-        Vec::with_capacity(in_window.values().map(Vec::len).sum::<usize>() + next_after.len());
-    for (guide_id, entries) in in_window {
-        for (start, stop, title) in entries {
-            programmes.push((guide_id.clone(), start, stop, title));
-        }
-    }
-    for (guide_id, (start, stop, title)) in next_after {
-        programmes.push((guide_id, start, stop, title));
-    }
     Ok(IndexedGuide {
         channels,
-        programmes,
         has_programmes,
     })
 }
@@ -428,18 +373,11 @@ fn write_guide_index(
     indexed: &IndexedGuide,
 ) -> crate::Result<()> {
     connection.execute("DELETE FROM guide_channels", [])?;
-    connection.execute("DELETE FROM guide_programmes", [])?;
     let mut insert_channel = connection.prepare(
         "INSERT INTO guide_channels (guide_id, name, name_key, id_key) VALUES (?1, ?2, ?3, ?4)",
     )?;
     for (id, name) in &indexed.channels {
         insert_channel.execute(params![id, name, normalized(name), normalized(id)])?;
-    }
-    let mut insert_programme = connection.prepare(
-        "INSERT OR IGNORE INTO guide_programmes (guide_id, start, stop, title) VALUES (?1, ?2, ?3, ?4)",
-    )?;
-    for (guide_id, start, stop, title) in &indexed.programmes {
-        insert_programme.execute(params![guide_id, start, stop, title])?;
     }
     Ok(())
 }

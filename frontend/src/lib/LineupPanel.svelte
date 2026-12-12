@@ -4,20 +4,17 @@
   import GuidePicker from './GuidePicker.svelte';
   import ChannelTest from './ChannelTest.svelte';
   import {
-    catalogAnnouncement, channelChanges, displayName, eventScheduleLabel, formatEventTime,
-    hideBrokenIcon, logoUrl, plexCategories, sortedChannels,
-    type EventSchedules, type PublishedChannel, type UnpublishedChannel
+    channelChanges, displayName, hideBrokenIcon, logoUrl, plexCategories, sortedChannels,
+    type PublishedChannel, type UnpublishedChannel
   } from './editor';
 
-  let { channels, removed, selectedId, disabled, published, schedules, schedulesLoading, onselect, onedit, onremove, onrestore }:
+  let { channels, removed, selectedId, disabled, published, onselect, onedit, onremove, onrestore }:
     {
       channels: UnpublishedChannel[];
       removed: PublishedChannel[];
       selectedId: string;
       disabled: boolean;
       published: Map<string, PublishedChannel> | null;
-      schedules: EventSchedules | null;
-      schedulesLoading: boolean;
       onselect: (id: string) => void;
       onedit: (ids: string[], changes: Partial<UnpublishedChannel>) => void;
       onremove: (ids: string[]) => void;
@@ -73,10 +70,6 @@
         break;
       case 'remove':
         onremove(checkedDraft);
-        break;
-      case 'event':
-      case 'regular':
-        onedit(checkedDraft, { event_slot: batchAction === 'event' });
         break;
       default:
         onedit(checkedDraft, { category: batchAction.slice('category:'.length) || null });
@@ -150,8 +143,6 @@
                   {/each}
                 </optgroup>
                 <optgroup label="Lineup" disabled={!checkedDraft.length}>
-                  <option value="event">Mark as event slots</option>
-                  <option value="regular">Mark as regular channels</option>
                   <option value="remove">Remove from draft</option>
                 </optgroup>
                 <option value="restore" disabled={!checkedRemoved.length}>Restore to draft</option>
@@ -185,7 +176,6 @@
                       <span class="row-text">
                         <strong>{name}</strong>
                         {#if row.category}<small>{row.category}</small>{/if}
-                        {#if row.event_slot}<small>{eventScheduleLabel(row, schedules, schedulesLoading)}</small>{/if}
                       </span>
                       {#if status === 'live'}
                         <span class="live-dot" title="Live on Plex" aria-label="Live on Plex"></span>
@@ -216,7 +206,6 @@
                       <span class="row-text">
                         <strong>{row.name}</strong>
                         {#if row.category}<small>{row.category}</small>{/if}
-                        {#if row.event_slot}<small>{eventScheduleLabel(row, schedules, schedulesLoading)}</small>{/if}
                       </span>
                       <button class="editor-button small" type="button" {disabled}
                         onclick={() => { if (onrestore([row])) checked.delete(row.id); }}>Restore</button>
@@ -230,7 +219,6 @@
       </div>
       <div class="channel-form">
         {#if channel}
-          {const publishedChannel = $derived(published?.get(channel.id))}
           <div class="inspector-header">
             {#if channel.has_logo}
               <img class="channel-icon" src={logoUrl(channel.id)} alt="" width="32" height="32"
@@ -243,11 +231,6 @@
                 {statusSummary(channel)}
               </p>
             </div>
-            <label class="check-label event-toggle">
-              <input type="checkbox" checked={channel.event_slot} {disabled}
-                onchange={(event) => onedit([channel.id], { event_slot: event.currentTarget.checked })} />
-              Event slot
-            </label>
           </div>
           {#if !channel.available}
             <p class="notice">This channel is missing from the source catalog. Remove it before publishing.</p>
@@ -271,35 +254,10 @@
             <label class="display-name">
               Display name
               <input value={channel.name_override ?? ''}
-                placeholder={channel.event_slot ? 'Stable display name (required)' : channel.provider_name}
-                required={channel.event_slot} disabled={disabled}
+                placeholder={channel.provider_name} disabled={disabled}
                 oninput={(event) => onedit([channel.id], { name_override: event.currentTarget.value || null })} />
             </label>
           </div>
-          {#if channel.event_slot || publishedChannel?.event_slot}
-            <div class="event-details">
-              {#if channel.event_slot}
-                {const announcement = $derived(catalogAnnouncement(channel, schedules))}
-                <h4>{publishedChannel?.event_slot && publishedChannel.guide_id !== channel.guide_id ? 'Draft event schedule' : 'Event schedule'}</h4>
-                <p>{eventScheduleLabel(channel, schedules, schedulesLoading)}</p>
-                {#if announcement}<p class="muted">Catalog announcement · {announcement}</p>{/if}
-              {/if}
-              {#if publishedChannel?.event_slot}
-                {#if !channel.event_slot || publishedChannel.guide_id !== channel.guide_id}
-                  <h4>Source schedule for published slot</h4>
-                  <p>{eventScheduleLabel(publishedChannel, schedules, schedulesLoading)}</p>
-                {/if}
-                {#if schedules?.published_updated_at != null}
-                  <p class="muted">Published guide built {formatEventTime(schedules.published_updated_at)}</p>
-                {/if}
-              {/if}
-              {#if schedules?.guide_updated_at != null}
-                <p class="muted">Source guide imported {formatEventTime(schedules.guide_updated_at)}{schedules.stale ? ' · stale' : ''}</p>
-              {:else if schedules?.stale}
-                <p class="muted">The last guide refresh failed.</p>
-              {/if}
-            </div>
-          {/if}
           {#key channel.id}
             <GuidePicker {channel} {disabled}
               onchange={(entry) => onedit([channel.id], {
@@ -448,7 +406,6 @@
     min-width: 0;
   }
   .inspector-title { min-width: 0; overflow-wrap: anywhere; }
-  .event-toggle { flex: none; align-self: start; margin-inline-start: auto; }
   .inspector-title h3 { font-size: 1.05rem; line-height: 1.3; }
   .status-line { font-size: var(--text-small); color: var(--color-muted); }
   .status-line.live { color: var(--color-live); }
@@ -459,8 +416,6 @@
     gap: var(--space-3);
   }
   .display-name { grid-column: 1 / -1; }
-  .event-details { display: grid; gap: 0.25rem; font-size: var(--text-small); overflow-wrap: anywhere; }
-  .event-details h4 { font-size: inherit; }
   .notice {
     padding: var(--space-2) var(--space-3);
     border-radius: var(--radius-control);

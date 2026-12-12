@@ -72,6 +72,10 @@ impl Account {
         url
     }
 
+    pub fn guide_url(&self) -> Url {
+        self.credentialed_url("xmltv.php")
+    }
+
     fn credentialed_url(&self, endpoint: &str) -> Url {
         let mut url = self.base.clone();
         url.path_segments_mut()
