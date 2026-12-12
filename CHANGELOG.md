@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.3](https://github.com/jonerrr/tally/compare/v0.2.2...v0.2.3) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deps:** update cargo dependencies ([#3](https://github.com/jonerrr/tally/issues/3)) ([0c2270a](https://github.com/jonerrr/tally/commit/0c2270a0423d4c38167b32bc328a918b8a5ac9ea))
+* **deps:** update rust crate jiff to v1 ([#6](https://github.com/jonerrr/tally/issues/6)) ([431c295](https://github.com/jonerrr/tally/commit/431c295038a87c944cd4650dffc9cb252c449ab1))
+* enhance event slot and title parsing for better matching ([f9f6655](https://github.com/jonerrr/tally/commit/f9f66553257651b602052331e5e4378a9ddbd164))
+* publish dialog scroll issues ([991f6cd](https://github.com/jonerrr/tally/commit/991f6cda867554e499079c98af179e73e3de7ffe))
+* remove custom event handling and set default tuners to 1 ([a2f5ba4](https://github.com/jonerrr/tally/commit/a2f5ba471fdeebecfd128b3eb43b77052dc46f85))
+* update renovate configuration to use best practices and group container images ([0fb1f68](https://github.com/jonerrr/tally/commit/0fb1f682c61637d82842e22b213ab57a40530a28))
+
 ## [0.2.2](https://github.com/jonerrr/tally/compare/v0.2.1...v0.2.2) (2026-12-04)
 
 
