@@ -1,10 +1,12 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
-  "constraints": {
-    "pnpm": "12.x"
-  },
+  "extends": ["config:best-practices"],
   "packageRules": [
+    {
+      "matchDatasources": ["docker"],
+      "groupName": "container images",
+      "groupSlug": "container-images"
+    },
     {
       "matchManagers": ["cargo"],
       "groupName": "cargo dependencies",
