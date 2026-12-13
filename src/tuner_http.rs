@@ -161,15 +161,28 @@ async fn channel_logo(State(app): State<AppState>, RoutePath(id): RoutePath<Stri
     let Some(lineup) = app.store.read().await else {
         return no_published_lineup();
     };
-    if !lineup
+    let Some(channel) = lineup
         .channels
         .iter()
-        .any(|channel| channel.id == id && channel.has_logo)
-    {
+        .find(|channel| channel.id == id && channel.has_logo)
+    else {
         return StatusCode::NOT_FOUND.into_response();
-    }
-    match app.store.logo_source(id).await {
-        Ok(Some(url)) => app.images.fetch(url).await,
+    };
+    let Some(source) = lineup.logo_source_id(channel) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match app.store.logo_source(source).await {
+        Ok(Some(url)) => {
+            let mut response = app.images.fetch(url).await;
+            if channel.pool_id.is_some() {
+                // The same URL can serve a different team's logo at the next request.
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("no-store"),
+                );
+            }
+            response
+        }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => store_error(error),
     }

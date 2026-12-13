@@ -64,11 +64,15 @@ impl Publication {
         if channel.pool_id.is_none() {
             return Some(&channel.id);
         }
+        let event = self.current_or_next(channel, now)?;
+        (event.start <= now).then_some(event.source.as_str())
+    }
+
+    pub(super) fn current_or_next(&self, channel: &Channel, now: i64) -> Option<&ScheduledSlot> {
         let listings = self.schedule.get(&channel.number)?;
         // The planner emits non-overlapping intervals in start order.
         let index = listings.partition_point(|event| event.stop <= now);
-        let event = listings.get(index)?;
-        (event.start <= now).then_some(event.source.as_str())
+        listings.get(index)
     }
 
     pub(super) fn programs_path(&self, data_dir: &Path) -> PathBuf {
@@ -231,6 +235,15 @@ impl LineupStore {
 pub struct LineupSnapshot(pub(super) Arc<Publication>);
 
 impl LineupSnapshot {
+    pub fn logo_source_id(&self, channel: &Channel) -> Option<String> {
+        if channel.pool_id.is_none() {
+            return Some(channel.id.clone());
+        }
+        self.0
+            .current_or_next(channel, super::events::now())
+            .map(|event| event.source.clone())
+    }
+
     pub fn source(&self, channel: &Channel) -> Option<String> {
         self.0
             .source_at(channel, super::events::now())

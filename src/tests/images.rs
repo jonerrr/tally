@@ -8,6 +8,17 @@ use tokio::net::TcpListener;
 
 use super::*;
 
+impl Images {
+    pub(crate) fn with_test_origin(mut self, address: SocketAddr) -> Self {
+        self.client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("logos.test", address)
+            .build()
+            .unwrap();
+        self
+    }
+}
+
 #[test]
 fn is_public_ip_rejects_private_special_and_mapped_ranges() {
     for public in [

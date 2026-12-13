@@ -296,6 +296,32 @@ fn pools_share_slots_filter_xmltv_and_route_only_during_scheduled_events() {
     let channel = &published.lineup.channels[0];
     assert_eq!(channel.name, "Events 1");
     let first = &published.schedule["900"][0];
+    assert_eq!(
+        published
+            .current_or_next(channel, first.start - 1)
+            .unwrap()
+            .source,
+        "a"
+    );
+    assert_eq!(
+        published
+            .current_or_next(channel, first.start)
+            .unwrap()
+            .source,
+        "a"
+    );
+    assert_eq!(
+        published
+            .current_or_next(channel, first.stop)
+            .unwrap()
+            .source,
+        "b"
+    );
+    assert!(
+        published
+            .current_or_next(channel, published.schedule["900"][1].stop)
+            .is_none()
+    );
     assert_eq!(published.source_at(channel, first.start - 1), None);
     assert_eq!(published.source_at(channel, first.start), Some("a"));
     assert_eq!(published.source_at(channel, first.stop), Some("b"));

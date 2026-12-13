@@ -134,6 +134,7 @@ fn publication_lineup(groups: &[unpublished::UnpublishedGroup]) -> crate::Result
         }
         if let Some(pool) = event_pool(group) {
             let identity = blake3::hash(group.id.as_bytes());
+            let has_logo = group.entries.iter().any(|entry| entry.has_logo);
             for index in 0..pool.settings.slots {
                 channels.push(Channel {
                     pool_id: Some(group.id.clone()),
@@ -141,7 +142,7 @@ fn publication_lineup(groups: &[unpublished::UnpublishedGroup]) -> crate::Result
                     number: (group.start_number + index).to_string(),
                     name: format!("{} {}", group.name, index + 1),
                     category: None,
-                    has_logo: false,
+                    has_logo,
                     guide_id: None,
                 });
             }

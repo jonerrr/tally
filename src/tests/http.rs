@@ -620,6 +620,19 @@ async fn read_text(response: Response) -> String {
 
 #[tokio::test]
 async fn virtual_tuner_routes_survive_restart_and_become_idle_after_refresh() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let images = crate::images::Images::new("http://tuner.example".into())
+        .unwrap()
+        .with_test_origin(listener.local_addr().unwrap());
+    let logos = Router::new().route(
+        "/{team}",
+        axum::routing::get(
+            |axum::extract::Path(team): axum::extract::Path<String>| async move {
+                ([(header::CONTENT_TYPE, "image/png")], team)
+            },
+        ),
+    );
+    let logo_server = tokio::spawn(async move { axum::serve(listener, logos).await.unwrap() });
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
     let db = crate::catalog::init(path).unwrap();
@@ -629,8 +642,13 @@ async fn virtual_tuner_routes_survive_restart_and_become_idle_after_refresh() {
         [revision.to_string()],
     )
     .unwrap();
-    db.execute_batch("INSERT INTO source_channels VALUES ('a',1,'A','Sports','a','one',NULL,'https://provider.test/feed');
-        INSERT INTO guide_channels VALUES ('one','A','a','one');").unwrap();
+    db.execute_batch(
+        "INSERT INTO source_channels VALUES
+        ('a',1,'A','Sports','a','one','http://logos.test/a','https://provider.test/feed'),
+        ('b',2,'B','Sports','b','two','http://logos.test/b','https://provider.test/other');
+        INSERT INTO guide_channels VALUES ('one','A','a','one'),('two','B','b','two');",
+    )
+    .unwrap();
     std::fs::create_dir(path.join("guides")).unwrap();
     let archive = path.join(format!("guides/{revision}.xmltv"));
     let listings = |title: &str| {
@@ -641,7 +659,7 @@ async fn virtual_tuner_routes_survive_restart_and_become_idle_after_refresh() {
     std::fs::write(&archive, listings("Match")).unwrap();
     let store = LineupStore::open(path.to_owned()).unwrap();
     let settings = json!({"slots":1,"deduplicate":false,"filter_mode":"exclude","rules":"^idle$"});
-    let selection = json!({"groups":[{"id":"sports","name":"Sports","start_number":900,"pool":settings,"entries":[{"id":"a"}]}]});
+    let selection = json!({"groups":[{"id":"sports","name":"Sports","start_number":900,"pool":settings,"entries":[{"id":"a"},{"id":"b"}]}]});
     let preview = crate::lineup::publishing::preview(
         path,
         serde_json::from_value(selection.clone()).unwrap(),
@@ -649,6 +667,8 @@ async fn virtual_tuner_routes_survive_restart_and_become_idle_after_refresh() {
     )
     .unwrap();
     let stream = format!("/stream/{}", preview.lineup.channels[0].id);
+    let logo = format!("/images/channels/{}", preview.lineup.channels[0].id);
+    let icon = crate::images::logo_url(&images.origin, &preview.lineup.channels[0].id);
     store.publish(serde_json::from_value(json!({
         "draft":{"groups":[]},"previous":null,"selection":selection,"expected":preview.lineup,"guide_revision":preview.guide_revision
     })).unwrap()).await.unwrap();
@@ -658,11 +678,20 @@ async fn virtual_tuner_routes_survive_restart_and_become_idle_after_refresh() {
         store: store.clone(),
         tuner: Tuner::new("ffmpeg".into(), 1).unwrap(),
         base_url: "http://tuner.example:5004".into(),
-        images: crate::images::Images::new("http://tuner.example".into()).unwrap(),
+        images,
         tuner_count: 1,
         refresh: None,
     });
     let lineup = request_json(&tuner, "/lineup.json").await;
+    let guide = read_text(request(&tuner, "GET", "/guide.xml").await).await;
+    assert!(guide.contains(&format!("<icon src=\"{icon}\"/>")));
+    let response = request(&tuner, "GET", &logo).await;
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(read_text(response).await, "a");
+    assert_eq!(
+        request(&tuner, "GET", "/images/channels/a").await.status(),
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(
         lineup[0]["URL"],
         format!("http://tuner.example:5004{stream}")
@@ -685,8 +714,20 @@ async fn virtual_tuner_routes_survive_restart_and_become_idle_after_refresh() {
         request(&tuner, "HEAD", "/auto/v900").await.status(),
         StatusCode::OK
     );
+    std::fs::write(&archive, "<tv><programme channel='two' start='20980101000000' stop='20990101000000'><title>Next</title></programme></tv>").unwrap();
+    assert_eq!(store.refresh_guide().await.unwrap(), Some(1));
+    assert_eq!(read_text(request(&tuner, "GET", &logo).await).await, "b");
+    assert_eq!(
+        request(&tuner, "HEAD", &stream).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     std::fs::write(&archive, listings("Idle")).unwrap();
     assert_eq!(store.refresh_guide().await.unwrap(), Some(0));
+    assert_eq!(
+        request(&tuner, "GET", &logo).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    logo_server.abort();
     assert_eq!(request_json(&tuner, "/lineup.json").await, lineup);
     assert_eq!(
         request(&tuner, "GET", "/auto/v900").await.status(),

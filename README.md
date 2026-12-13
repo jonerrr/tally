@@ -93,6 +93,8 @@ Tally uses the first nonempty XMLTV title and requires valid start and stop time
 
 Guide refreshes rebuild the schedule using published settings. Previews, publications, and refreshes keep an event on its previous slot when available. Renumbering a pool preserves its stream URLs. The virtual channels stay visible in Plex even when idle. Tuning an idle slot returns HTTP 503. Each tune opens the source scheduled at that instant. An open stream stays on its original source, so tune again for the next event. Plex fetches guide changes separately.
 
+If any source in a pool has a logo, the XMLTV guide gives each virtual channel a stable image URL. Each request returns the live source’s logo or, while idle, the next scheduled source’s logo. If there is no event or the selected source has no logo, the URL returns 404. Tally sends `Cache-Control: no-store` for virtual logos. Clients decide when to request the image again.
+
 This release uses database schema 8 and a new publication format. Start with a fresh `DATA_DIR` and recreate the lineup. There is no migration.
 
 ## Connect Plex
