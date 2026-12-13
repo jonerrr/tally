@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.0](https://github.com/jonerrr/tally/compare/v0.2.3...v0.3.0) (2026-12-13)
+
+
+### Features
+
+* channel group support and ui/ux improvements ([c5aedce](https://github.com/jonerrr/tally/commit/c5aedce40a4c1e412d545e99d505adee678f2414))
+* setup hk for git hooks and setup frontend linting/formatting/testing ([33d4955](https://github.com/jonerrr/tally/commit/33d49550c9a9f2a21a099ab273f3d002ae9a90e5))
+* virtual channels ([a64c326](https://github.com/jonerrr/tally/commit/a64c32615e67bfa1bf6465614e856bb3991f4b0f))
+
+
+### Bug Fixes
+
+* enhance container image build process with metadata labels and annotations ([f4082d2](https://github.com/jonerrr/tally/commit/f4082d2dd7a4ff05b440a2ce162c63fb52ae2140))
+* improve virtual channel config options ([6789ec1](https://github.com/jonerrr/tally/commit/6789ec1df050d4782b0e59405edd8595362539aa))
+
 ## [0.2.3](https://github.com/jonerrr/tally/compare/v0.2.2...v0.2.3) (2026-12-12)
 
 
