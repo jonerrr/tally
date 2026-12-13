@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/jonerrr/tally/compare/v0.3.0...v0.4.0) (2026-12-13)
+
+
+### Features
+
+* enhance logo handling for virtual channels and improve logo fetching logic ([3057fc9](https://github.com/jonerrr/tally/commit/3057fc96bb3c559985f4076c8491576584f4106c))
+
 ## [0.3.0](https://github.com/jonerrr/tally/compare/v0.2.3...v0.3.0) (2026-12-13)
 
 
