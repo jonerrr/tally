@@ -640,7 +640,7 @@ async fn virtual_tuner_routes_survive_restart_and_become_idle_after_refresh() {
     };
     std::fs::write(&archive, listings("Match")).unwrap();
     let store = LineupStore::open(path.to_owned()).unwrap();
-    let settings = json!({"slots":1,"exclusions":"^idle$"});
+    let settings = json!({"slots":1,"deduplicate":false,"filter_mode":"exclude","rules":"^idle$"});
     let selection = json!({"groups":[{"id":"sports","name":"Sports","start_number":900,"pool":settings,"entries":[{"id":"a"}]}]});
     let preview = crate::lineup::publishing::preview(
         path,

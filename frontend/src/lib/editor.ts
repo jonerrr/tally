@@ -31,7 +31,17 @@ export type UnpublishedEntry = {
 	guide_status: GuideStatus;
 };
 
-export type PoolSettings = { slots: number; exclusions: string };
+export type PoolSettings = {
+	slots: number;
+	filter_mode: 'include' | 'exclude';
+	rules: string;
+	deduplicate: boolean;
+};
+
+export function defaultPoolSettings(): PoolSettings {
+	return { slots: 1, filter_mode: 'exclude', rules: '', deduplicate: false };
+}
+
 export type EventListing = {
 	source_conflict: boolean;
 	title: string;
@@ -532,7 +542,12 @@ function poolChanges(groups: UnpublishedGroup[], published: PublishedLineup | nu
 		const old = previous.get(id);
 		if (!pool || !old) return [];
 		const changes: string[] = [];
-		if (old.settings.exclusions !== pool.exclusions) changes.push('Exclusions changed');
+		if (old.settings.filter_mode !== pool.filter_mode || old.settings.rules !== pool.rules)
+			changes.push('Title filter changed');
+		if (old.settings.deduplicate !== pool.deduplicate)
+			changes.push(
+				pool.deduplicate ? 'Duplicate events merged' : 'Duplicate events kept separately'
+			);
 		const sources = new Map(old.sources.map((source) => [source.id, source]));
 		const common = entries.filter((entry) => sources.has(entry.id));
 		const added = entries.length - common.length;

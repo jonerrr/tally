@@ -229,9 +229,9 @@ fn save_sorts_groups_by_start_number_and_trims_names() {
 
 #[test]
 fn event_pool_validates_filters_and_reserves_its_virtual_channel_range() {
-    let group = |slots, exclusions| {
+    let group = |slots, rules| {
         serde_json::from_value(json!({"groups":[
-        {"id":"a","name":"Pool","start_number":100,"pool":{"slots":slots,"exclusions":exclusions}},
+        {"id":"a","name":"Pool","start_number":100,"pool":{"slots":slots,"deduplicate":false,"filter_mode":"exclude","rules":rules}},
         {"id":"b","name":"News","start_number":102}
     ]})).unwrap()
     };
@@ -242,7 +242,7 @@ fn event_pool_validates_filters_and_reserves_its_virtual_channel_range() {
     assert!(message.contains("Pool") && message.contains("line 3"));
 
     let max_start: Selection = serde_json::from_value(json!({"groups":[
-        {"id":"a","name":"Pool","start_number":u32::MAX,"pool":{"slots":1,"exclusions":""},"entries":[
+        {"id":"a","name":"Pool","start_number":u32::MAX,"pool":{"slots":1,"deduplicate":false,"filter_mode":"exclude","rules":""},"entries":[
             {"id":"one","name":null},
             {"id":"two","name":"   "}
         ]}

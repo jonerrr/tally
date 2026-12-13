@@ -9,7 +9,9 @@ use crate::UserError;
 #[serde(deny_unknown_fields)]
 pub struct PoolSettings {
     pub slots: u32,
-    pub exclusions: String,
+    pub filter_mode: FilterMode,
+    pub rules: String,
+    pub deduplicate: bool,
 }
 
 impl PoolSettings {
@@ -18,7 +20,13 @@ impl PoolSettings {
             .map(|slots| {
                 Ok(Self {
                     slots,
-                    exclusions: row.get(4)?,
+                    filter_mode: match row.get::<_, String>(4)?.as_str() {
+                        "include" => FilterMode::Include,
+                        "exclude" => FilterMode::Exclude,
+                        _ => return Err(rusqlite::Error::InvalidQuery),
+                    },
+                    rules: row.get(5)?,
+                    deduplicate: row.get(6)?,
                 })
             })
             .transpose()
@@ -30,30 +38,30 @@ impl PoolSettings {
                 UserError("Choose between 1 and 256 virtual channels per group".into()).into(),
             );
         }
-        compile_exclusions(&self.exclusions)?;
+        compile_rules(&self.rules)?;
         Ok(())
     }
 
     pub fn filter(&self) -> crate::Result<RegexSet> {
-        compile_exclusions(&self.exclusions)
+        compile_rules(&self.rules)
     }
 }
 
-pub fn compile_exclusions(exclusions: &str) -> crate::Result<RegexSet> {
-    let patterns = exclusions.lines().map(str::trim).filter(|s| !s.is_empty());
+pub fn compile_rules(rules: &str) -> crate::Result<RegexSet> {
+    let patterns = rules.lines().map(str::trim).filter(|s| !s.is_empty());
     RegexSetBuilder::new(patterns)
         .case_insensitive(true)
         .build()
         .map_err(|e| {
-            for (index, line) in exclusions.lines().enumerate() {
+            for (index, line) in rules.lines().enumerate() {
                 if let Err(error) = RegexSetBuilder::new([line.trim()])
                     .case_insensitive(true)
                     .build()
                 {
-                    return UserError(format!("Exclusion line {}: {error}", index + 1)).into();
+                    return UserError(format!("Title filter line {}: {error}", index + 1)).into();
                 }
             }
-            UserError(format!("Invalid event title exclusions: {e}")).into()
+            UserError(format!("Invalid event title rules: {e}")).into()
         })
 }
 
@@ -107,19 +115,8 @@ pub fn schedule<T>(
     candidates.sort_by_key(|event| (event.listing.start, event.priority));
     let mut ends = vec![i64::MIN; pool.settings.slots as usize];
     let mut source_ends = vec![i64::MIN; pool.sources.len()];
-    // Equal starts on one feed are adjacent. Bound deduplication memory to that batch.
-    let mut batch = None;
-    let mut seen = std::collections::HashSet::new();
-    candidates.retain(|event| {
-        let listing = &event.listing;
-        let key = (event.priority, listing.start);
-        if batch != Some(key) {
-            batch = Some(key);
-            seen.clear();
-        }
-        seen.insert((listing.stop, listing.title.clone()))
-    });
-
+    let mut keep = vec![true; candidates.len()];
+    let mut seen = HashMap::new();
     let mut i = 0;
     while i < candidates.len() {
         let start = candidates[i].listing.start;
@@ -129,12 +126,27 @@ pub fn schedule<T>(
         }
         let free_count = ends.iter().filter(|&&end| end <= start).count();
         let mut winners = Vec::new();
-        for (k, event) in candidates[i..j].iter_mut().enumerate() {
-            if source_ends[event.priority] > start {
-                event.listing.source_conflict = true;
+        seen.clear();
+        for k in i..j {
+            let event = &candidates[k];
+            let busy = source_ends[event.priority] > start;
+            let source = (!pool.settings.deduplicate).then_some(event.priority);
+            let key = (source, event.listing.stop, event.listing.title.clone());
+            // Keep one skipped copy unless another feed can carry this event.
+            let first = seen.entry(key).or_insert(k);
+            if *first != k {
+                if busy || !candidates[*first].listing.source_conflict {
+                    keep[k] = false;
+                    continue;
+                }
+                keep[*first] = false;
+                *first = k;
+            }
+            if busy {
+                candidates[k].listing.source_conflict = true;
             } else if winners.len() < free_count {
                 source_ends[event.priority] = event.listing.stop;
-                winners.push(i + k);
+                winners.push(k);
             }
         }
         for &k in &winners {
@@ -159,5 +171,27 @@ pub fn schedule<T>(
         }
         i = j;
     }
+    let mut keep = keep.into_iter();
+    candidates.retain(|_| keep.next().unwrap());
     candidates
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FilterMode {
+    Include,
+    Exclude,
+}
+
+impl FilterMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Include => "include",
+            Self::Exclude => "exclude",
+        }
+    }
+
+    pub fn allows(self, rules: &RegexSet, title: &str) -> bool {
+        rules.is_empty() || rules.is_match(title) == (self == Self::Include)
+    }
 }

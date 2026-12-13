@@ -1,134 +1,117 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
-	import { api, jsonRequest, type UnpublishedGroup } from './editor';
+	import { onDestroy, untrack } from 'svelte';
+	import { api, jsonRequest, type PoolSettings, type UnpublishedGroup } from './editor';
 
 	let {
+		guideGeneration,
 		group,
 		disabled,
 		onchange
 	}: {
+		guideGeneration: number;
 		group: UnpublishedGroup;
 		disabled: boolean;
-		onchange: (value: string) => void;
+		onchange: (changes: Partial<Pick<PoolSettings, 'filter_mode' | 'rules'>>) => void;
 	} = $props();
 
 	type Suggestion = { title: string; count: number; pattern: string; matches: number[] };
-	type Report = { suggestions: Suggestion[]; counts: number[] | null };
+	type Report = {
+		suggestions: Suggestion[];
+		counts: number[] | null;
+		total: number;
+		matched: number;
+	};
 	let scanningKey = $state<string | null>(null);
 	let errorState = $state<{ key: string; message: string } | null>(null);
-	let scanResult = $state<{
-		key: string;
-		titles: Suggestion[];
-		counts: Record<string, number>;
-		message: string;
-		stale: boolean;
-	}>({
-		key: '',
-		titles: [],
-		counts: {},
-		message: '',
-		stale: false
-	});
+	let scanResult = $state<(Report & { key: string; rules: string; validated: string }) | null>(
+		null
+	);
 	let timer: ReturnType<typeof setTimeout>;
 	let request: AbortController | undefined;
-	const lines = $derived(group.pool?.exclusions.split('\n') ?? []);
+	const text = $derived(group.pool?.rules ?? '');
+	const lines = $derived(text.split('\n'));
 	const rules = $derived(
 		lines.map((line, index) => ({ line: line.trim(), index })).filter((rule) => rule.line)
 	);
 	const guides = $derived(group.entries.flatMap((row) => (row.guide_id ? [row.guide_id] : [])));
-	const guidesKey = $derived(`${group.id}\0${guides.join('\0')}`);
+	const guidesKey = $derived(`${guideGeneration}\0${group.id}\0${guides.join('\0')}`);
 	const scanning = $derived(scanningKey === guidesKey);
 	const error = $derived(errorState?.key === guidesKey ? errorState.message : '');
-	const activeScan = $derived(scanResult.key === guidesKey ? scanResult : null);
-	const titles = $derived(activeScan?.titles ?? []);
-	const ruleCounts = $derived(activeScan?.counts ?? {});
-	const countsStale = $derived(activeScan?.stale ?? false);
-	const message = $derived(activeScan?.message ?? '');
+
+	const activeScan = $derived(scanResult?.key === guidesKey ? scanResult : null);
+	const titles = $derived(activeScan?.suggestions ?? []);
+	const countsStale = $derived(activeScan && activeScan.rules !== text);
+	const validating = $derived(activeScan && activeScan.validated !== text);
+	const include = $derived(group.pool?.filter_mode === 'include');
+	const kept = $derived.by(() => {
+		if (!activeScan || countsStale || error) return null;
+		if (!rules.length) return activeScan.total;
+		return include ? activeScan.matched : activeScan.total - activeScan.matched;
+	});
 	const visiblePatterns = $derived(new Set(titles.map((row) => row.pattern.toLowerCase())));
 	const extraRules = $derived(
-		rules.filter((rule) => !visiblePatterns.has(rule.line.toLowerCase()))
+		rules
+			.map((rule, position) => ({ ...rule, position }))
+			.filter((rule) => !visiblePatterns.has(rule.line.toLowerCase()))
 	);
 
+	let expanded = $state(untrack(() => rules.length > 0));
 	onDestroy(() => {
 		request?.abort();
 		clearTimeout(timer);
 	});
 
-	async function check(scan: boolean) {
+	async function query(value: string, body: { guide_ids: string[] } | { titles: string[] }) {
 		clearTimeout(timer);
 		request?.abort();
 		const current = new AbortController();
 		request = current;
 		const key = guidesKey;
-		const prevTitles = titles;
-		const prevCounts = ruleCounts;
-		const activeRules = rules;
-		if (scan) scanningKey = key;
+		scanningKey = 'guide_ids' in body ? key : null;
 		errorState = null;
 		try {
 			const report = await api<Report>('/pool-titles', {
-				...jsonRequest('POST', {
-					exclusions: group.pool?.exclusions ?? '',
-					guide_ids: scan ? guides : [],
-					titles: scan ? [] : prevTitles.map((row) => row.title)
-				}),
+				...jsonRequest('POST', { rules: value, ...body }),
 				signal: current.signal
 			});
-			if (current.signal.aborted || key !== guidesKey) return;
-			const nextTitles = scan
-				? report.suggestions
-				: report.suggestions.map((row, i) => ({
-						...row,
-						count: prevTitles[i]?.count ?? row.count
-					}));
-			let nextCounts = prevCounts;
-			let nextStale = activeScan?.stale ?? false;
-			if (scan && report.counts) {
-				const mapped: Record<string, number> = Object.create(null);
-				activeRules.forEach((rule, index) => {
-					const count = report.counts?.[index];
-					if (count !== undefined) mapped[rule.line] = count;
-				});
-				nextCounts = mapped;
-				nextStale = false;
-			}
-			const nextMessage =
-				scan && !nextTitles.length
-					? 'No timed listings found. Check the source guide mappings.'
-					: '';
-			scanResult = {
-				key,
-				titles: nextTitles,
-				counts: nextCounts,
-				message: nextMessage,
-				stale: nextStale
-			};
+			if (!current.signal.aborted && key === guidesKey) return report;
 		} catch (failure) {
 			if (!current.signal.aborted && key === guidesKey) {
 				errorState = {
 					key,
 					message: failure instanceof Error ? failure.message : 'Could not read titles.'
 				};
+				expanded = true;
 			}
 		} finally {
-			if (!current.signal.aborted && scan && scanningKey === key) {
-				scanningKey = null;
-			}
+			if (!current.signal.aborted) scanningKey = null;
 		}
+	}
+
+	async function scan() {
+		const key = guidesKey;
+		const value = text;
+		const report = await query(value, { guide_ids: guides });
+		if (report) scanResult = { ...report, key, rules: value, validated: value };
+	}
+
+	async function validate(value: string) {
+		const report = await query(value, { titles: titles.map((row) => row.title) });
+		if (!report || !activeScan) return;
+		activeScan.validated = value;
+		activeScan.suggestions.forEach((row, i) => {
+			row.matches = report.suggestions[i].matches;
+		});
 	}
 
 	function edit(value: string, immediate = false) {
 		request?.abort();
+		scanningKey = null;
 		clearTimeout(timer);
-		if (scanResult.key === guidesKey) {
-			scanResult = { ...scanResult, stale: true };
-		}
-		onchange(value);
-		if (immediate) {
-			void check(false);
-		} else {
-			timer = setTimeout(() => void check(false), 250);
-		}
+		errorState = null;
+		onchange({ rules: value });
+		if (immediate) void validate(value);
+		else timer = setTimeout(() => void validate(value), 250);
 	}
 
 	function remove(index: number) {
@@ -137,7 +120,6 @@
 
 	function toggle(pattern: string, checked: boolean) {
 		if (checked) {
-			const text = group.pool?.exclusions ?? '';
 			edit(text + (text && !text.endsWith('\n') ? '\n' : '') + pattern, true);
 		} else {
 			const target = pattern.toLowerCase();
@@ -147,68 +129,95 @@
 </script>
 
 <div class="titles">
-	<strong>Exclude titles</strong>
+	<label>
+		Title filter
+		<select
+			{disabled}
+			value={group.pool?.filter_mode}
+			onchange={(event) =>
+				onchange({ filter_mode: event.currentTarget.value === 'include' ? 'include' : 'exclude' })}
+		>
+			<option value="include">Include only matching</option>
+			<option value="exclude">Exclude matching</option>
+		</select>
+	</label>
 	<button
 		type="button"
 		class="editor-button small"
-		onclick={() => check(true)}
+		onclick={scan}
 		disabled={disabled || scanning || !guides.length}
 	>
-		{scanning
-			? 'Checking…'
-			: titles.length
-				? 'Refresh titles and counts'
-				: 'Find titles to exclude'}
+		{scanning ? 'Checking…' : titles.length ? 'Refresh counts' : 'Find titles'}
 	</button>
-	{#if message}<p role="status">{message}</p>{/if}
+
+	{#if !guides.length}
+		<p class="muted">Map a source to a guide to find titles.</p>
+	{/if}
 	{#each titles as { title, count, pattern, matches } (title)}
 		{const custom = $derived(
-			matches.some((i) => rules[i]?.line.toLowerCase() !== pattern.toLowerCase())
+			!validating && matches.some((i) => rules[i]?.line.toLowerCase() !== pattern.toLowerCase())
 		)}
 		<label class="check-label">
 			<input
 				type="checkbox"
-				disabled={disabled || scanning || custom || !!error}
-				checked={matches.length > 0}
+				disabled={disabled || scanning || !!validating || custom || !!error}
+				checked={validating
+					? rules.some((rule) => rule.line.toLowerCase() === pattern.toLowerCase())
+					: matches.length > 0}
 				onchange={(event) => toggle(pattern, event.currentTarget.checked)}
 			/>
-			<span>{title}{custom ? ' · excluded by rule' : ''}</span>
+			<span>{title}{custom ? ' · matched by rule' : ''}</span>
 			<span>×{count}</span>
 		</label>
 	{/each}
-	{#each extraRules as rule (rule.index)}
-		{const count = $derived(
-			Object.hasOwn(ruleCounts, rule.line) ? ruleCounts[rule.line] : undefined
-		)}
-		<div class="rule">
-			<code>{rule.line}</code>
-			<span class={{ stale: countsStale }}>
-				{count === undefined ? '' : `${count} ${count === 1 ? 'match' : 'matches'}`}
-			</span>
-			<button
-				type="button"
-				class="editor-button small"
-				{disabled}
-				aria-label={`Remove ${rule.line}`}
-				onclick={() => remove(rule.index)}
-			>
-				Remove
-			</button>
-		</div>
-	{/each}
-	<details>
-		<summary>Advanced exclusions</summary>
+
+	{#if include && !rules.length}
+		<p role="status">No rules selected. All listings will be kept.</p>
+	{/if}
+	{#if countsStale && !error}
+		<p role="status">Rules changed. Refresh counts to see updated totals.</p>
+	{:else if activeScan && kept !== null}
+		<p role="status">
+			{activeScan.total
+				? `${kept} of ${activeScan.total} listings kept`
+				: 'No timed listings found. Check the source guide mappings.'}
+		</p>
+	{/if}
+	{#if activeScan && activeScan.total}
+		<p class="muted">Counts are before merging duplicates and assigning slots.</p>
+	{/if}
+	<details bind:open={expanded}>
+		<summary>Advanced rules ({rules.length})</summary>
 		<label>
-			One case-insensitive regular expression per line
+			One case-insensitive regex per line
 			<textarea
 				rows="4"
 				{disabled}
 				spellcheck="false"
-				value={group.pool?.exclusions ?? ''}
+				value={group.pool?.rules ?? ''}
 				aria-invalid={!!error}
-				placeholder="^No Event Today$&#10;^Signing Off$"
+				placeholder={include ? '^NFL Football' : '^No Event Today$\n^Signing Off$'}
 				oninput={(event) => edit(event.currentTarget.value)}></textarea>
 		</label>
+		<p class="muted">A title can match any rule. Leave blank to keep all listings.</p>
+		{#each extraRules as rule (rule.index)}
+			{const count = $derived(countsStale ? undefined : activeScan?.counts?.[rule.position])}
+			<div class="rule">
+				<code>{rule.line}</code>
+				<span>
+					{count === undefined ? '' : `${count} ${count === 1 ? 'match' : 'matches'}`}
+				</span>
+				<button
+					type="button"
+					class="editor-button small"
+					{disabled}
+					aria-label={`Remove ${rule.line}`}
+					onclick={() => remove(rule.index)}
+				>
+					Remove
+				</button>
+			</div>
+		{/each}
 	</details>
 	{#if error}<p role="alert">{group.name} · {error}</p>{/if}
 </div>
@@ -234,14 +243,14 @@
 	.rule {
 		grid-template-columns: 1fr auto auto;
 	}
-	.stale {
-		color: var(--color-muted);
-	}
 	summary {
 		cursor: pointer;
-		color: var(--color-accent);
-		margin-bottom: var(--space-2);
 	}
+	details[open] {
+		display: grid;
+		gap: var(--space-2);
+	}
+
 	[role='alert'] {
 		color: var(--color-danger);
 		font-family: var(--font-mono);
@@ -249,6 +258,8 @@
 		overflow-wrap: anywhere;
 	}
 	textarea {
+		display: block;
+		margin-block: var(--space-2);
 		width: 100%;
 		resize: vertical;
 		background: var(--color-page);

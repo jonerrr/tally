@@ -89,7 +89,7 @@
 		<p class="notice">Some overlapping listings share one source and cannot play together.</p>
 	{/if}
 	{#if !events.length}
-		<p>No current or upcoming listings. Check the guide mappings and exclusions.</p>
+		<p>No current or upcoming listings. Check the guide mappings and title filter.</p>
 	{:else if !visible.length}
 		<p>No events in this filter.</p>
 	{/if}

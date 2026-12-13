@@ -84,15 +84,16 @@ Publishing updates the live tuner lineup and filtered XMLTV guide atomically, in
 Select a group and change **Publish group as** to **Event pool**. Set the starting number and the number of virtual channels. For example, a pool named Hockey with two slots starting at 900 publishes Hockey 1 and Hockey 2 on 900 and 901 regardless of how many sources you add.
 
 1. Add event feeds to the group and check their XMLTV mappings. If multiple sources share a guide ID, the first source wins.
-2. Select **Find titles to exclude** to pick from up to 12 common titles. Refresh the counts to see how many listings match each rule. Under **Advanced exclusions**, enter one case-insensitive regular expression per line, such as `^No Event Today$` or `^Live in [0-9]+ hours?$`. Blank rules exclude nothing.
-3. Select **Preview schedule** to inspect live, upcoming, and skipped events in your local timezone. Earlier starts take priority, with source order within the group breaking ties. Repeated listings are deduplicated. Skipped events show whether the pool is full or another listing is using the same source. More slots only help when the pool is full.
-4. Select **Publish** to review lineup changes. Expand a pool to check its schedule. If the guide changes during review, review the new schedule before publishing.
+2. Under **Title filter**, choose **Include only matching** to keep titles matching any rule, or **Exclude matching** (the default) to drop them. Select **Find titles** to pick from up to 12 common titles. Under **Advanced rules**, enter one case-insensitive regular expression per line. For example, include `^NFL Football` for games on regional stations, or exclude `^No Event Today$` for idle feeds. Blank rules keep all listings in either mode. Select **Refresh counts** after editing rules. Counts cover listings before merging and slot assignment.
+3. Enable **Merge duplicate events across sources** to use the first available source in group order for each exact XMLTV title, start time, and stop time. If the first source is busy, the next free source can carry the event. Merging is off by default. The schedule always removes duplicates within a single source.
+4. Select **Preview schedule** to inspect live, upcoming, and skipped events in your local timezone. Earlier starts take priority, with source order within the group breaking ties. Skipped events show whether the pool is full or another listing is using the same source. More slots only help when the pool is full.
+5. Select **Publish** to review lineup changes. Expand a pool to check its schedule. If the guide changes during review, review the new schedule before publishing.
 
 Tally uses the first nonempty XMLTV title and requires valid start and stop times. Listings without an offset use UTC. Missing listings leave a slot idle. Tally never reads game times from provider channel names or probes streams to decide which events to schedule.
 
 Guide refreshes rebuild the schedule using published settings. Previews, publications, and refreshes keep an event on its previous slot when available. Renumbering a pool preserves its stream URLs. The virtual channels stay visible in Plex even when idle. Tuning an idle slot returns HTTP 503. Each tune opens the source scheduled at that instant. An open stream stays on its original source, so tune again for the next event. Plex fetches guide changes separately.
 
-This release uses database schema 6 and a new publication format. Start with a fresh `DATA_DIR` and recreate the lineup. There is no migration.
+This release uses database schema 8 and a new publication format. Start with a fresh `DATA_DIR` and recreate the lineup. There is no migration.
 
 ## Connect Plex
 

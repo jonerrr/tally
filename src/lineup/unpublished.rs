@@ -78,9 +78,10 @@ pub fn save(data_dir: &Path, selection: Selection) -> crate::Result<Vec<Unpublis
     Ok(groups)
 }
 
+const SELECT_GROUPS: &str = "SELECT id, name, start_number, pool_slots, filter_mode, rules, deduplicate FROM unpublished_groups ORDER BY start_number";
+
 pub(crate) fn current_selection(connection: &Connection) -> crate::Result<Selection> {
-    let mut group_query = connection
-        .prepare("SELECT id, name, start_number, pool_slots, exclusions FROM unpublished_groups ORDER BY start_number")?;
+    let mut group_query = connection.prepare(SELECT_GROUPS)?;
     let mut groups = group_query
         .query_map([], |row| {
             Ok(SelectedGroup {
@@ -136,8 +137,8 @@ pub(super) fn replace(
     connection.execute("DELETE FROM unpublished_groups", [])?;
     {
         let mut insert_group = connection.prepare(
-            "INSERT INTO unpublished_groups (id, name, start_number, pool_slots, exclusions)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO unpublished_groups (id, name, start_number, pool_slots, filter_mode, rules, deduplicate)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
         let mut insert_entry = connection.prepare(
             "INSERT INTO unpublished_entries (
@@ -154,7 +155,9 @@ pub(super) fn replace(
                 trimmed_name,
                 group.start_number,
                 group.pool.as_ref().map(|p| p.slots),
-                group.pool.as_ref().map(|p| &p.exclusions)
+                group.pool.as_ref().map(|p| p.filter_mode.as_str()),
+                group.pool.as_ref().map(|p| &p.rules),
+                group.pool.as_ref().map(|p| p.deduplicate)
             ])?;
             for (entry_index, entry) in group.entries.iter().enumerate() {
                 let inserted = insert_entry.execute(params![
@@ -188,8 +191,7 @@ fn show(data_dir: &Path) -> crate::Result<Vec<UnpublishedGroup>> {
 }
 
 pub(crate) fn load(connection: &Connection) -> crate::Result<Vec<UnpublishedGroup>> {
-    let mut group_query = connection
-        .prepare("SELECT id, name, start_number, pool_slots, exclusions FROM unpublished_groups ORDER BY start_number")?;
+    let mut group_query = connection.prepare(SELECT_GROUPS)?;
     let mut groups = group_query
         .query_map([], |row| {
             Ok(UnpublishedGroup {

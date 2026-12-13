@@ -274,7 +274,7 @@ fn pools_share_slots_filter_xmltv_and_route_only_during_scheduled_events() {
     let selection = || {
         serde_json::from_str(
             r#"{"groups":[{"id":"g","name":"Events","start_number":900,
-        "pool":{"slots":1,"exclusions":"^idle$\n^live in \\d+ hours$"},
+        "pool":{"slots":1,"deduplicate":false,"filter_mode":"exclude","rules":"^idle$\n^live in \\d+ hours$"},
         "entries":[{"id":"a","category":"Sports"},{"id":"b"},{"id":"c"}]},
         {"id":"next","name":"Regular","start_number":901}]}"#,
         )
@@ -320,7 +320,9 @@ fn refresh_preserves_a_game_on_the_second_slot_when_the_first_slot_clears() {
         start_number: 900,
         settings: events::PoolSettings {
             slots: 2,
-            exclusions: String::new(),
+            filter_mode: events::FilterMode::Exclude,
+            deduplicate: false,
+            rules: String::new(),
         },
         sources: vec![Source {
             id: "game".into(),
@@ -379,7 +381,7 @@ fn preview_and_publish_keep_the_refreshed_slot_and_reject_a_changed_guide() {
     let selection = |start, name: &str| {
         serde_json::from_value(serde_json::json!({"groups":[
         {"id":"other","name":name,"start_number":10,"entries":[{"id":"c","name":name}]},
-        {"id":"g","name":"Pool","start_number":start,"pool":{"slots":2,"exclusions":""},"entries":[{"id":"a"},{"id":"b"}]}
+        {"id":"g","name":"Pool","start_number":start,"pool":{"slots":2,"deduplicate":false,"filter_mode":"exclude","rules":""},"entries":[{"id":"a"},{"id":"b"}]}
     ]})).unwrap()
     };
     unpublished::save(path, selection(900, "Other")).unwrap();
@@ -451,8 +453,8 @@ fn shared_guides_deduplicate_per_pool_and_distinguish_source_conflicts() {
         <programme channel='one' start='209901010300' stop='209901010500'><title>Next</title></programme></tv>"));
     let selection = || {
         serde_json::from_value(serde_json::json!({"groups":[
-        {"id":"g","name":"Pool","start_number":900,"pool":{"slots":2,"exclusions":""},"entries":[{"id":"a"}]},
-        {"id":"h","name":"Other","start_number":910,"pool":{"slots":1,"exclusions":""},"entries":[{"id":"c"}]}
+        {"id":"g","name":"Pool","start_number":900,"pool":{"slots":2,"deduplicate":false,"filter_mode":"exclude","rules":""},"entries":[{"id":"a"}]},
+        {"id":"h","name":"Other","start_number":910,"pool":{"slots":1,"deduplicate":false,"filter_mode":"exclude","rules":""},"entries":[{"id":"c"}]}
     ]})).unwrap()
     };
     let schedules = preview(data.path(), selection(), None).unwrap().schedules;
@@ -487,18 +489,21 @@ fn title_counts_merge_case_escape_literals_and_limit_suggestions() {
         TitleQuery {
             guide_ids: vec!["one".into(), "one".into()],
             titles: vec![],
-            exclusions: "^game\n\nHD".into(),
+            rules: "^game\n\nHD".into(),
         },
     )
     .unwrap();
     assert_eq!(report.suggestions.len(), 12);
     assert_eq!(report.counts, Some(vec![1002, 2]));
+    assert_eq!((report.total, report.matched), (1002, 1002));
     let first = &report.suggestions[0];
     assert_eq!(first.count, 2);
     assert_eq!(first.matches, [0, 1]);
     let literal = events::PoolSettings {
         slots: 1,
-        exclusions: first.pattern.clone(),
+        filter_mode: events::FilterMode::Exclude,
+        deduplicate: false,
+        rules: first.pattern.clone(),
     }
     .filter()
     .unwrap();
@@ -510,7 +515,7 @@ fn title_counts_merge_case_escape_literals_and_limit_suggestions() {
 fn empty_first_pool_publishes_idle_slots() {
     let (data, _, _) = event_fixture("<tv/>");
     let selection = || {
-        serde_json::from_str(r#"{"groups":[{"id":"empty","name":"Pool","start_number":900,"pool":{"slots":1,"exclusions":""}}]}"#).unwrap()
+        serde_json::from_str(r#"{"groups":[{"id":"empty","name":"Pool","start_number":900,"pool":{"slots":1,"deduplicate":false,"filter_mode":"exclude","rules":""}}]}"#).unwrap()
     };
     let reviewed = preview(data.path(), selection(), None).unwrap();
     let (published, report) = publish(
@@ -536,7 +541,9 @@ fn same_start_tie_keeps_existing_slot_when_capacity_allows_and_respects_priority
         start_number: 900,
         settings: events::PoolSettings {
             slots,
-            exclusions: String::new(),
+            filter_mode: events::FilterMode::Exclude,
+            deduplicate: false,
+            rules: String::new(),
         },
         sources: ["new", "live"]
             .into_iter()
@@ -605,4 +612,162 @@ fn timestamp_accepts_compact_utc_and_colon_offsets() {
         timestamp("20990101100000 -0500")
     );
     assert_eq!(timestamp("20990101100000 bogus"), None);
+}
+
+#[test]
+fn inclusion_rules_apply_to_preview_saved_publication_and_refresh() {
+    let (data, db, _) = event_fixture(
+        r#"<tv>
+        <programme channel="one" start="209901010100" stop="209901010200"><title>News</title></programme>
+        <programme channel="one" start="209901010200" stop="209901010300"><title>NFL Football</title></programme>
+        <programme channel="one" start="209901010300" stop="209901010400"><title>Hockey</title></programme>
+    </tv>"#,
+    );
+    let path = data.path();
+    let selection = |mode, rules| {
+        serde_json::from_value(serde_json::json!({"groups":[
+        {"id":"g","name":"Pool","start_number":900,"pool":{"slots":1,"deduplicate":false,"filter_mode":mode,"rules":rules},"entries":[{"id":"a"}]}
+    ]})).unwrap()
+    };
+    for mode in ["include", "exclude"] {
+        assert_eq!(
+            preview(path, selection(mode, "  \n "), None)
+                .unwrap()
+                .schedules["g"]
+                .len(),
+            3
+        );
+    }
+    let draft = || selection("include", "^nfl\n\nHockey$");
+    let preview = preview(path, draft(), None).unwrap();
+    assert_eq!(
+        preview.schedules["g"]
+            .iter()
+            .map(|row| row.title.as_str())
+            .collect::<Vec<_>>(),
+        ["NFL Football", "Hockey"]
+    );
+    unpublished::save(path, draft()).unwrap();
+    assert_eq!(unpublished::current_selection(&db).unwrap(), draft());
+    let (published, report) = publish_saved(path).unwrap();
+    assert_eq!(report.programs, 2);
+    let (refreshed, total) = refresh_published_guide(path, &published).unwrap().unwrap();
+    assert_eq!(total, 2);
+    assert!(
+        !fs::read_to_string(refreshed.programs_path(path))
+            .unwrap()
+            .contains("News")
+    );
+}
+
+#[test]
+fn merging_duplicate_events_uses_source_order_before_slot_assignment_and_on_refresh() {
+    let (data, db, archive) = event_fixture(
+        r#"<tv>
+        <programme channel="one" start="209901011300 -0500" stop="209901011600 -0500"><title>Game</title><desc>First in XML</desc></programme>
+        <programme channel="two" start="209901011800" stop="209901012100"><title>Game</title><desc>Preferred feed</desc></programme>
+    </tv>"#,
+    );
+    let path = data.path();
+    let selection = |deduplicate| {
+        serde_json::from_value(serde_json::json!({"groups":[
+        {"id":"g","name":"Pool","start_number":900,"pool":{"slots":1,"filter_mode":"include","rules":"^Game","deduplicate":deduplicate},"entries":[{"id":"b"},{"id":"a"}]}
+    ]})).unwrap()
+    };
+    let separate = preview(path, selection(false), None).unwrap();
+    assert_eq!(separate.schedules["g"].len(), 2);
+    assert!(separate.schedules["g"][1].number.is_none());
+
+    let merged = preview(path, selection(true), None).unwrap();
+    assert_eq!(merged.schedules["g"].len(), 1);
+    assert_eq!(merged.schedules["g"][0].source, "b");
+    unpublished::save(path, selection(true)).unwrap();
+    assert_eq!(
+        unpublished::current_selection(&db).unwrap(),
+        selection(true)
+    );
+    let (published, report) = publish_saved(path).unwrap();
+    assert_eq!(report.programs, 1);
+    assert_eq!(published.schedule["900"][0].source, "b");
+    let guide = fs::read_to_string(published.programs_path(path)).unwrap();
+    assert!(guide.contains("Preferred feed"));
+    assert!(!guide.contains("First in XML"));
+
+    fs::write(archive, r#"<tv>
+        <programme channel="one" start="209901021800" stop="209901022100"><title>Game 2</title></programme>
+        <programme channel="two" start="209901021800" stop="209901022100"><title>Game 2</title></programme>
+    </tv>"#).unwrap();
+    let (refreshed, total) = refresh_published_guide(path, &published).unwrap().unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(refreshed.schedule["900"][0].source, "b");
+    assert!(
+        fs::read_to_string(refreshed.programs_path(path))
+            .unwrap()
+            .contains("Game 2")
+    );
+}
+
+#[test]
+fn merging_requires_the_same_title_start_and_stop() {
+    let (data, _, _) = event_fixture(
+        r#"<tv>
+        <programme channel="one" start="209901011800" stop="209901012100"><title>Game</title></programme>
+        <programme channel="two" start="209901011800" stop="209901012100"><title>Other game</title></programme>
+        <programme channel="two" start="209901011800" stop="209901012101"><title>Game</title></programme>
+        <programme channel="two" start="209901011801" stop="209901012100"><title>Game</title></programme>
+    </tv>"#,
+    );
+    let selection = serde_json::from_value(serde_json::json!({"groups":[
+        {"id":"g","name":"Pool","start_number":900,"pool":{"slots":2,"filter_mode":"exclude","rules":"","deduplicate":true},"entries":[{"id":"a"},{"id":"b"}]}
+    ]})).unwrap();
+    let result = preview(data.path(), selection, None).unwrap();
+    assert_eq!(result.schedules["g"].len(), 4);
+}
+
+#[test]
+fn merged_event_uses_the_first_free_source_and_reports_one_conflict_when_all_are_busy() {
+    let (data, _, _) = event_fixture(
+        r#"<tv>
+        <programme channel="one" start="209901011200" stop="209901011400"><title>Hockey</title></programme>
+        <programme channel="one" start="209901011300" stop="209901011500"><title>Football</title></programme>
+        <programme channel="two" start="209901011300" stop="209901011500"><title>Football</title></programme>
+        <programme channel="one" start="209901011330" stop="209901011600"><title>Tennis</title></programme>
+        <programme channel="two" start="209901011330" stop="209901011600"><title>Tennis</title></programme>
+    </tv>"#,
+    );
+    let selection = serde_json::from_value(serde_json::json!({"groups":[
+        {"id":"g","name":"Pool","start_number":900,"pool":{"slots":3,"filter_mode":"exclude","rules":"","deduplicate":true},"entries":[{"id":"a"},{"id":"b"}]}
+    ]})).unwrap();
+    let result = preview(data.path(), selection, None).unwrap();
+    let rows = &result.schedules["g"];
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].title, "Football");
+    assert_eq!(rows[1].source, "b");
+    assert_eq!(rows[1].number.as_deref(), Some("901"));
+    assert_eq!(rows[2].title, "Tennis");
+    assert!(rows[2].source_conflict);
+    assert!(rows[2].number.is_none());
+}
+
+#[test]
+fn counts_apply_case_sensitive_rules_before_grouping_suggestions() {
+    let (data, _, _) = event_fixture(
+        r#"<tv>
+        <programme channel="one" start="209901011200" stop="209901011400"><title>Game</title></programme>
+        <programme channel="one" start="209901011400" stop="209901011500"><title>GAME</title></programme>
+    </tv>"#,
+    );
+    let report = pool_titles(
+        data.path(),
+        TitleQuery {
+            guide_ids: vec!["one".into()],
+            titles: vec![],
+            rules: "(?-i)^Game$".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!((report.total, report.matched), (2, 1));
+    assert_eq!(report.counts, Some(vec![1]));
+    assert_eq!(report.suggestions.len(), 1);
+    assert_eq!(report.suggestions[0].count, 2);
 }

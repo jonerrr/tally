@@ -32,9 +32,12 @@ CREATE TABLE IF NOT EXISTS unpublished_groups (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     pool_slots INTEGER,
-    exclusions TEXT,
+    filter_mode TEXT CHECK (filter_mode IN ('include', 'exclude')),
+    rules TEXT,
+    deduplicate INTEGER CHECK (deduplicate IN (0, 1)),
     start_number INTEGER NOT NULL UNIQUE CHECK (start_number >= 1),
-    CHECK ((pool_slots IS NULL AND exclusions IS NULL) OR (pool_slots BETWEEN 1 AND 256 AND exclusions IS NOT NULL))
+    CHECK ((pool_slots IS NULL AND filter_mode IS NULL AND rules IS NULL AND deduplicate IS NULL) OR
+           (pool_slots IS NOT NULL AND pool_slots BETWEEN 1 AND 256 AND filter_mode IS NOT NULL AND rules IS NOT NULL AND deduplicate IS NOT NULL))
 );
 
 CREATE TABLE IF NOT EXISTS unpublished_entries (

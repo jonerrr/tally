@@ -45,6 +45,7 @@
 	};
 
 	let tunerUrl = $state('');
+	let guideGeneration = $state(0);
 	let refreshAvailable = $state(false);
 	let catalogReady = $state(false);
 	let catalogChannels = $state<CatalogChannel[]>([]);
@@ -197,6 +198,7 @@
 	function refreshSources() {
 		return perform('Refreshing source data…', async () => {
 			const report = await api<RefreshReport>('/refresh', { method: 'POST' });
+			if (report.guide_updated) guideGeneration++;
 			await readEditor();
 			const catalog = report.catalog_updated
 				? 'Stream catalog refreshed.'
@@ -673,6 +675,7 @@
 				disabled={!!busy}
 			/>
 			<LineupPanel
+				{guideGeneration}
 				bind:this={lineupRef}
 				{groups}
 				removed={diff.restorable}

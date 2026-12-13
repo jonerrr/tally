@@ -4,6 +4,7 @@
 	import PoolTitles from './PoolTitles.svelte';
 	import {
 		api,
+		defaultPoolSettings,
 		groupRangeLabel,
 		jsonRequest,
 		selection,
@@ -15,6 +16,7 @@
 	} from './editor';
 
 	let {
+		guideGeneration,
 		group,
 		groupIndex,
 		groupCount,
@@ -29,6 +31,7 @@
 		ondeletegroup,
 		onresolveoverlaps
 	}: {
+		guideGeneration: number;
 		group: UnpublishedGroup;
 		groupIndex: number;
 		groupCount: number;
@@ -246,7 +249,7 @@
 					oneditgroup(group.id, {
 						pool:
 							event.currentTarget.value === 'pool'
-								? (group.inactivePool ?? { slots: 1, exclusions: '' })
+								? (group.inactivePool ?? defaultPoolSettings())
 								: null
 					})}
 			>
@@ -284,6 +287,33 @@
 		<p class="status-line">
 			Earlier starts take priority. For ties, drag sources into priority order.
 		</p>
+		<PoolTitles
+			{guideGeneration}
+			{group}
+			{disabled}
+			onchange={(changes) =>
+				group.pool &&
+				oneditgroup(group.id, {
+					pool: { ...group.pool, ...changes }
+				})}
+		/>
+		<label class="check-label">
+			<input
+				type="checkbox"
+				{disabled}
+				checked={group.pool.deduplicate}
+				onchange={(event) =>
+					group.pool &&
+					oneditgroup(group.id, {
+						pool: { ...group.pool, deduplicate: event.currentTarget.checked }
+					})}
+			/>
+			Merge duplicate events across sources
+		</label>
+		<p class="status-line">
+			When the title, start and end times match exactly, use the first available source in group
+			order.
+		</p>
 		{#if warnings.size}
 			<p class="warning-text">
 				{warnings.size} source mapping {warnings.size === 1 ? 'warning' : 'warnings'}. Check the
@@ -299,15 +329,6 @@
 			{loading ? 'Reading schedule…' : 'Preview schedule'}
 		</button>
 		{#if failure}<p class="field-error" role="alert">{failure}</p>{/if}
-		<PoolTitles
-			{group}
-			{disabled}
-			onchange={(exclusions) =>
-				group.pool &&
-				oneditgroup(group.id, {
-					pool: { ...group.pool, exclusions }
-				})}
-		/>
 	{/if}
 </div>
 
@@ -409,6 +430,11 @@
 	}
 	.warning-text {
 		color: var(--color-notice);
+	}
+	.check-label {
+		display: flex;
+		gap: var(--space-2);
+		align-items: center;
 	}
 	.preview-button {
 		justify-self: start;

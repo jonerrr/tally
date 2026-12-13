@@ -33,6 +33,7 @@
 	} from './editor';
 
 	let {
+		guideGeneration,
 		groups,
 		removed,
 		target,
@@ -54,6 +55,7 @@
 		onremove,
 		onrestore
 	}: {
+		guideGeneration: number;
 		groups: UnpublishedGroup[];
 		removed: PublishedChannel[];
 		target: InspectorTarget;
@@ -967,6 +969,7 @@
 					{const activeGroup = $derived(activeGroupContext.group)}
 					{#key activeGroup.id}
 						<GroupInspector
+							{guideGeneration}
 							group={activeGroup}
 							groupIndex={activeGroupContext.groupIndex}
 							groupCount={groups.length}

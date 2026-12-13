@@ -447,7 +447,7 @@ fn write_mapped_programs(
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TitleQuery {
-    exclusions: String,
+    rules: String,
     #[serde(default)]
     guide_ids: Vec<String>,
     #[serde(default)]
@@ -458,6 +458,8 @@ pub struct TitleQuery {
 pub struct TitleReport {
     suggestions: Vec<Title>,
     counts: Option<Vec<usize>>,
+    total: usize,
+    matched: usize,
 }
 
 #[derive(Serialize)]
@@ -469,8 +471,10 @@ struct Title {
 }
 
 pub fn pool_titles(path: &Path, query: TitleQuery) -> crate::Result<TitleReport> {
-    let filter = events::compile_exclusions(&query.exclusions)?;
+    let filter = events::compile_rules(&query.rules)?;
     let mut counts = None;
+    let mut total = 0;
+    let mut matched = 0;
     let mut titles = if query.guide_ids.is_empty() {
         // Recheck rules against the visible suggestions without reopening the guide.
         query.titles.into_iter().map(|title| (title, 0)).collect()
@@ -490,6 +494,14 @@ pub fn pool_titles(path: &Path, query: TitleQuery) -> crate::Result<TitleReport>
                 |id| guides.contains(id),
                 |_, tag, content, version| {
                     if let Some((_, _, title)) = timed_title(tag, content, version, now)? {
+                        total += 1;
+                        let matches = filter.matches(&title);
+                        if matches.matched_any() {
+                            matched += 1;
+                        }
+                        for i in matches.iter() {
+                            totals[i] += 1;
+                        }
                         frequencies
                             .entry(title.to_lowercase())
                             .or_insert((title, 0usize))
@@ -503,11 +515,6 @@ pub fn pool_titles(path: &Path, query: TitleQuery) -> crate::Result<TitleReport>
             }
         }
         let mut titles = frequencies.into_values().collect::<Vec<_>>();
-        for (title, count) in &titles {
-            for i in filter.matches(title).iter() {
-                totals[i] += count;
-            }
-        }
         counts = Some(totals);
         titles.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         titles
@@ -530,6 +537,8 @@ pub fn pool_titles(path: &Path, query: TitleQuery) -> crate::Result<TitleReport>
     Ok(TitleReport {
         suggestions,
         counts,
+        total,
+        matched,
     })
 }
 
@@ -645,7 +654,12 @@ fn copy_programs<R: BufRead, W: Write>(
                 let mut xml = None;
                 for &(i, priority) in sources {
                     let planner = &mut planners[i];
-                    if planner.filter.is_match(&title) {
+                    if !planner
+                        .pool
+                        .settings
+                        .filter_mode
+                        .allows(&planner.filter, &title)
+                    {
                         continue;
                     }
                     let payload = planner.keep_xml.then(|| {

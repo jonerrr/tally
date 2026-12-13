@@ -36,7 +36,7 @@ describe('PublishDialog', () => {
 		const onclose = vi.fn();
 		const onconfirm = vi.fn();
 		const diff: LineupDiff = {
-			pools: [{ id: 'p1', name: 'Sports', changes: ['Exclusions changed'] }],
+			pools: [{ id: 'p1', name: 'Sports', changes: ['Title filter changed'] }],
 			added: [addedChannel],
 			changed: [
 				{

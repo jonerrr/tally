@@ -36,7 +36,12 @@ function makeEntry(name: string, index: number): UnpublishedEntry {
 
 const entries = ['A', 'B', 'C'].map(makeEntry);
 const group: UnpublishedGroup = { id: 'sports', name: 'Hockey', entries, start_number: 900 };
-const pool: PoolSettings = { slots: 2, exclusions: '^Idle$' };
+const pool: PoolSettings = {
+	slots: 2,
+	filter_mode: 'exclude',
+	deduplicate: false,
+	rules: '^Idle$'
+};
 const sports = updateGroup(group, { pool });
 const channels: PublishedChannel[] = [0, 1].map((index) => ({
 	id: `stable-${index}`,
@@ -81,8 +86,15 @@ describe('editor helpers', () => {
 			resolveGroupOverlaps([restored, { ...group, id: 'next', start_number: 901 }])[1].start_number
 		).toBe(902);
 
-		const explicit = updateGroup(individual, { pool: { slots: 4, exclusions: '' } });
-		expect(explicit.pool).toEqual({ slots: 4, exclusions: '' });
+		const explicit = updateGroup(individual, {
+			pool: { slots: 4, filter_mode: 'exclude', deduplicate: false, rules: '' }
+		});
+		expect(explicit.pool).toEqual({
+			slots: 4,
+			filter_mode: 'exclude',
+			deduplicate: false,
+			rules: ''
+		});
 	});
 
 	test('slot count changes are not double-counted alongside added or removed channels', () => {
@@ -114,18 +126,33 @@ describe('editor helpers', () => {
 		expect(diff.pools.length).toBe(0);
 	});
 
-	test('source order and exclusions appear once per pool, independent of slot count', () => {
+	test('changing only the title filter mode needs publication', () => {
+		const changed = updateGroup(sports, { pool: { ...pool, filter_mode: 'include' } });
+		expect(draftSummary([changed], published).changed).toBe(1);
+	});
+
+	test('changing only duplicate handling appears in publish review', () => {
+		const changed = updateGroup(sports, { pool: { ...pool, deduplicate: true } });
+		const diff = computeDiff(
+			{ groups: [changed], lineup: published, guide_revision: null, schedules: {} },
+			published
+		);
+		expect(diff.pools[0].changes).toEqual(['Duplicate events merged']);
+		expect(draftSummary([changed], published).changed).toBe(1);
+	});
+
+	test('source order and rules appear once per pool, independent of slot count', () => {
 		expect(draftSummary([sports], published).hasChanges).toBe(false);
 		const changed = {
 			...sports,
 			entries: sports.entries.toReversed(),
-			pool: { ...pool, exclusions: '' }
+			pool: { ...pool, rules: '' }
 		};
 		const diff = computeDiff(
 			{ groups: [changed], lineup: published, guide_revision: null, schedules: {} },
 			published
 		);
-		expect(diff.pools[0].changes).toEqual(['Exclusions changed', 'Source priority changed']);
+		expect(diff.pools[0].changes).toEqual(['Title filter changed', 'Source priority changed']);
 		expect(diff.changed.length).toBe(0);
 		expect(draftSummary([changed], published).changed).toBe(1);
 	});
