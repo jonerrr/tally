@@ -45,7 +45,7 @@ jobs:
       - name: Validate hk configuration
         run: hk validate
 
-      - uses: jdx/hk-action@010c88ef0d95f8abe028a35e999333363df0ac00 # v0.1.0
+      - uses: jdx/hk-action@3d8a3bd5c16d494548df6271896e65bea2187d60 # v0.1.1
         with:
           install: false
           files: all
